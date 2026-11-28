@@ -197,3 +197,45 @@ def test_production_activation_requires_exact_blocked_package():
     after["requestTracingEnabled"] = True
     with pytest.raises(ValueError):
         production_activation(change, live, "production")
+
+
+@pytest.mark.parametrize(
+    "state,relay", [("production-blocked", False), ("blocked", True)]
+)
+def test_publisher_accepts_exact_preview_parameters(
+    monkeypatch, tmp_path, state, relay
+):
+    import sys
+    from scripts import publish_gateway as publisher
+    from scripts.azure_release import release_parameters
+
+    sub = "00000000-0000-4000-8000-000000000001"
+    for key, value in dict(
+        AZURE_SUBSCRIPTION_ID=sub,
+        KF_GROUP="fixture",
+        KF_SITE="site",
+        KF_LOCATION="eastus",
+    ).items():
+        monkeypatch.setenv(key, value)
+    params = release_parameters(state, "site", "eastus", "a" * 64, "b" * 64)
+    assert ("attachRelay" in params) is relay
+    plan = dict(
+        commit="c" * 40,
+        state=state,
+        target_sha=digest([f"/subscriptions/{sub}/resourceGroups/fixture", params]),
+    )
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    monkeypatch.setattr(
+        sys, "argv", ["publish", "--approved", str(path), "--digest", digest(plan)]
+    )
+    monkeypatch.setattr(publisher, "package", lambda: (b"", "a" * 64, "b" * 64))
+    monkeypatch.setattr(publisher, "run", lambda args: plan["commit"].encode())
+    reached = []
+    monkeypatch.setattr(publisher, "publish", lambda *args: reached.append(args[0]))
+    publisher.main()
+    assert reached == [plan]
+    monkeypatch.setenv("KF_SITE", "different")
+    with pytest.raises(SystemExit):
+        publisher.main()
+    assert reached == [plan]

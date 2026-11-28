@@ -21,6 +21,20 @@ def digest(value):
     ).hexdigest()
 
 
+def release_parameters(state, site, location, package_sha, gateway_sha):
+    """Canonical parameters for preview, protected apply and package publication."""
+    params = dict(
+        siteName=site,
+        location=location,
+        packageSha=package_sha,
+        gatewaySha=gateway_sha,
+        edgeState=state if state in {"production", "synthetic"} else "blocked",
+    )
+    if state in {"foundation", "blocked", "synthetic"}:
+        params["attachRelay"] = state != "foundation"
+    return params
+
+
 def run(args):
     proc = subprocess.run(args, capture_output=True)
     if proc.returncode or proc.stderr.strip():
@@ -726,18 +740,7 @@ def main():
                 str(template),
             ]
         )
-        params = {
-            "siteName": site,
-            "location": location,
-            "edgeState": state
-            if state in {"synthetic", "production", "rollback"}
-            else "blocked",
-            "attachRelay": state != "foundation",
-            "packageSha": package_sha,
-            "gatewaySha": code_sha,
-        }
-        if production_release:
-            del params["attachRelay"]
+        params = release_parameters(state, site, location, package_sha, code_sha)
         if rollback:
             params.update(
                 loaderBase64=baseline["loaderBase64"],
