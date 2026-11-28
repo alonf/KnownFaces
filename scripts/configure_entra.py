@@ -33,7 +33,14 @@ def main():
         type=Path,
         help="Private copy of the installed policy, including existing owner mappings",
     )
+    cli.add_argument(
+        "--without-read",
+        action="store_true",
+        help="Omit the MCP history/read grant from an explicit workflow scope set",
+    )
     args = cli.parse_args()
+    if args.without_read and args.workflow_scopes is None:
+        cli.error("--without-read needs explicit --workflow-scopes")
     if args.production_review and (
         args.workflow_scopes is None or not args.home_policy
     ):
@@ -42,6 +49,8 @@ def main():
         )
     c = config(args.config)
     requested = {"read", *(args.workflow_scopes or [])}
+    if args.without_read:
+        requested.discard("read")
     scope_text = " ".join("knownfaces." + s for s in sorted(requested))
     redirect = urlsplit(args.redirect or "")
     if args.redirect and (
@@ -207,7 +216,9 @@ def main():
                         if scope["value"].split(".")[-1] in requested
                     ],
                 }
-            ],
+            ]
+            if requested
+            else [],
         ),
     )
     rsp, csp = principal(api), principal(client)
@@ -231,7 +242,10 @@ def main():
             )
     if grants.get("@odata.nextLink") or len(grants["value"]) > 1:
         raise SystemExit("Unexpected number of delegated grants")
-    if not grants["value"]:
+    if not requested:
+        if grants["value"]:
+            graph("DELETE", "oauth2PermissionGrants/" + grants["value"][0]["id"])
+    elif not grants["value"]:
         graph(
             "POST",
             "oauth2PermissionGrants",
@@ -295,7 +309,9 @@ def main():
         if not existing["value"]:
             graph("POST", "oauth2PermissionGrants", expected)
         policy = installed.model_dump(mode="json")
-        policy.update(read_enabled=True, recognize_enabled="recognize" in requested)
+        policy.update(
+            read_enabled="read" in requested, recognize_enabled="recognize" in requested
+        )
         policy["photo_review"] = (policy.get("photo_review") or {}) | {
             "network": "internet",
             "app_origin": f"https://{host}",

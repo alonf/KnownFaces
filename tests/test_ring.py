@@ -682,3 +682,10 @@ def test_internet_snapshot_authorization(flow):
         http.get("/v1/photo-review/" + sid + "/preview", headers=good).status_code
         == 404
     )
+
+
+def test_read_can_be_revoked_while_intake_remains_enabled(flow):
+    _, _, _, path = flow
+    policy = RemotePolicy.load(path).model_copy(update={"read_enabled": False})
+    assert "knownfaces.read" not in policy.enabled_scopes
+    assert "knownfaces.intake" in policy.enabled_scopes

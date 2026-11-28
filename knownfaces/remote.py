@@ -36,7 +36,9 @@ def build_remote(policy, store, verifier):
         scopes.update(photo_tools.SCOPES)
 
     def challenge(scope, error=None):
-        value = f'Bearer resource_metadata="{policy.discovery_url}", scope="{policy.scope_uri(scope)}"'
+        value = f'Bearer resource_metadata="{policy.discovery_url}"'
+        if scope:
+            value += f', scope="{policy.scope_uri(scope)}"'
         return value + (f', error="{error}"' if error else "")
 
     async def authorize(ctx, call_next):
@@ -215,7 +217,12 @@ def build_remote(policy, store, verifier):
                     401,
                     headers={
                         "WWW-Authenticate": challenge(
-                            "knownfaces.read", "invalid_token"
+                            (
+                                "knownfaces.read"
+                                if policy.read_enabled
+                                else next(iter(sorted(policy.enabled_scopes)), None)
+                            ),
+                            "invalid_token",
                         ),
                         "Cache-Control": "no-store",
                     },
