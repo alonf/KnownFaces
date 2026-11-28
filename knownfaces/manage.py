@@ -27,17 +27,26 @@ def main():
     )
     forget.add_argument("person_id", type=UUID)
     forget.add_argument("--apply", action="store_true")
+    delete = commands.add_parser(
+        "delete-ring-snapshot",
+        help="Delete an event original, observations and face evidence",
+    )
+    delete.add_argument("snapshot", type=UUID)
+    delete.add_argument("--apply", action="store_true")
     args = cli.parse_args()
     folder = Path(os.getenv("KF_DATA", "data"))
     if args.command == "token":
         print(Access(folder).keys[args.role])
         return
     source = folder / "knownfaces.db"
-    if args.command in {"prune", "forget"}:
+    if args.command in {"prune", "forget", "delete-ring-snapshot"}:
         print(
             json.dumps(
                 maintain(
-                    source, forget=getattr(args, "person_id", None), apply=args.apply
+                    source,
+                    forget=getattr(args, "person_id", None),
+                    apply=args.apply,
+                    ring_snapshot=getattr(args, "snapshot", None),
                 )
             )
         )

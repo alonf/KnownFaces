@@ -19,6 +19,7 @@ from .remote_oauth import EntraVerifier
 from .remote_policy import RemotePolicy
 from .remote_store import RemoteStore
 from .vision import Vision
+from . import ring_tools
 
 SCOPES = {
     "visit_history": "knownfaces.read",
@@ -30,6 +31,10 @@ METADATA = "/.well-known/oauth-protected-resource"
 
 
 def build_remote(policy, store, verifier):
+    scopes = dict(SCOPES)
+    if policy.ring:
+        scopes.update(ring_tools.SCOPES)
+
     def challenge(scope, error=None):
         value = f'Bearer resource_metadata="{policy.discovery_url}", scope="{policy.scope_uri(scope)}"'
         return value + (f', error="{error}"' if error else "")
@@ -44,7 +49,7 @@ def build_remote(policy, store, verifier):
             return await call_next(ctx)
         principal = ctx.request.state.principal
         name = (ctx.params or {}).get("name")
-        required = SCOPES.get(name) if isinstance(name, str) else None
+        required = scopes.get(name) if isinstance(name, str) else None
         if required not in policy.enabled_scopes or required not in principal.scopes:
             store.audit(principal.actor, name if required else "unknown_tool", "denied")
             meta = {}
@@ -56,6 +61,13 @@ def build_remote(policy, store, verifier):
                 is_error=True,
                 content=[types.TextContent(type="text", text="Permission denied")],
                 _meta=meta,
+            )
+        if name in ring_tools.SCOPES and not await run_in_threadpool(
+            store.admit_ring, principal.actor
+        ):
+            return types.CallToolResult(
+                is_error=True,
+                content=[types.TextContent(type="text", text="Request limit reached")],
             )
         try:
             result = await call_next(ctx)
@@ -74,21 +86,33 @@ def build_remote(policy, store, verifier):
     mcp = MCPServer(
         "KnownFaces MCP",
         version="1",
+        instructions=ring_tools.AGENT_INSTRUCTIONS if policy.ring else None,
         middleware=[authorize],
         subscriptions=False,
     )
 
     def tool(name):
-        scope = SCOPES[name]
+        scope = scopes[name]
+        advertised = [scope]
+        if name == "prepare_ring_alert":
+            advertised += [
+                s
+                for s in ("knownfaces.read", "knownfaces.recognize")
+                if s in policy.enabled_scopes
+            ]
         return mcp.tool(
             name=name,
             meta={
                 "securitySchemes": [
-                    {"type": "oauth2", "scopes": [policy.scope_uri(scope)]}
+                    {
+                        "type": "oauth2",
+                        "scopes": [policy.scope_uri(s) for s in advertised],
+                    }
                 ]
             },
             annotations=types.ToolAnnotations(
-                read_only_hint=scope != "knownfaces.manage",
+                read_only_hint=scope == "knownfaces.read"
+                or name == "identify_approved_snapshot",
                 open_world_hint=False,
                 idempotent_hint=True,
             ),
@@ -132,6 +156,8 @@ def build_remote(policy, store, verifier):
             reference,
         )
 
+    if policy.ring:
+        ring_tools.register(tool, store, policy)
     host = urlsplit(policy.resource).netloc
     transport = mcp.streamable_http_app(
         json_response=True,
@@ -194,7 +220,7 @@ def build_remote(policy, store, verifier):
             request.state.principal = principal
             # Modern MCP includes routing headers. The dispatch check above also covers legacy clients.
             name = request.headers.get("mcp-name", "")
-            scope = SCOPES.get(name)
+            scope = scopes.get(name)
             if (
                 request.headers.get("mcp-method") == "tools/call"
                 and scope

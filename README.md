@@ -93,6 +93,10 @@ docker compose cp knownfaces:/tmp/knownfaces-backup.db ./knownfaces-backup.db
 
 To restore into a **fresh volume**, copy the backup to `/data/knownfaces.db` before starting the service and give the container user (UID 10001) read/write access. Keep the original volume until the restored service's image and identity counts have been checked. Preserve `/data/credentials.json` separately to retain existing tokens, or allow the fresh instance to generate new ones. Pending webhook deliveries can resume when the destination is configured. Inspect volume usage with `docker compose exec knownfaces du -sh /data`.
 
+## Ring event photos
+
+The optional remote workflow saves an authorized Ring event on the home host and returns an exact review link. The owner can label a selected person in chat, including someone facing away. [Ring setup, tools and acceptance](docs/ring-snapshot-review.md)
+
 ## License
 
 The KnownFaces source code is available under the [MIT License](LICENSE). The build downloads YuNet and SFace with their own licenses and includes the notices in the local image. The source repository contains no model weights or portrait fixtures. [YuNet license](https://github.com/opencv/opencv_zoo/blob/47534e27c9851bb1128ccc0102f1145e27f23f98/models/face_detection_yunet/LICENSE) · [SFace license](https://github.com/opencv/opencv_zoo/blob/47534e27c9851bb1128ccc0102f1145e27f23f98/models/face_recognition_sface/LICENSE)

@@ -65,6 +65,20 @@ function date(time) {
   return time ? new Date(time).toLocaleString() : "No camera sightings";
 }
 async function list(more = false) {
+  const snapshot = new URLSearchParams(location.search).get("snapshot");
+  if (snapshot && !more) {
+    const url = "/v1/ring-review/" + encodeURIComponent(snapshot);
+    const review = await api(url);
+    signed(true);
+    el("ring-review").hidden = false;
+    el("ring-preview").src = url + "/preview";
+    el("ring-event").textContent = [review.cameraId, date(review.capturedAt), review.status].join(" · ");
+    el("ring-people").replaceChildren(...review.people.map(p => text("li", [
+      p.ownerLabel ? "Owner label: " + p.ownerLabel : "Unlabeled",
+      p.modelMatch ? "Model match: " + p.modelMatch.name : p.modelResult.replaceAll("_", " "),
+    ].join(" · "))));
+    return;
+  }
   const query = new URLSearchParams({ cursor: more ? cursor : "" });
   if (nameFilter) query.set("name", nameFilter);
   const data = await api("/v1/people?" + query);

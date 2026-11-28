@@ -68,6 +68,8 @@ gh workflow run azure.yml --ref main -f operation=provision-foundation -f review
 
 ## Configure the private Entra client
 
+The registration script binds both the public HTTPS MCP URL and the `api://` scope prefix to the same v2 API. ChatGPT sends the former in its OAuth `resource` parameter and the latter in its read scope. If Entra returns `AADSTS9010010`, verify that the exact public MCP URL, including `/mcp`, is in the API registration's `identifierUris`. The client registration must also contain the exact callback displayed for this connector. If the tenant rejects the HTTPS identifier, resolve the hostname binding before retrying.
+
 The API and client can be created before a connector exists. Omit the optional redirect on the first run, then rerun with the exact callback displayed by ChatGPT. This preserves the client secret. Run the script as the tenant operator authorized to configure the two dedicated registrations and grant consent to the single approved user.
 
 ```powershell

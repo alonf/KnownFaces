@@ -17,8 +17,16 @@ def main():
     cli.add_argument("--private-dir", type=Path, required=True)
     cli.add_argument("--redirect", help="Exact callback from ChatGPT when available")
     cli.add_argument("--apply", action="store_true")
+    cli.add_argument(
+        "--workflow-scopes",
+        nargs="*",
+        choices=["intake", "recognize", "label", "enroll"],
+        help="Explicitly reconcile this user's Ring grants. An empty list restores read-only.",
+    )
     args = cli.parse_args()
     c = config(args.config)
+    requested = {"read", *(args.workflow_scopes or [])}
+    scope_text = " ".join("knownfaces." + s for s in sorted(requested))
     redirect = urlsplit(args.redirect or "")
     if args.redirect and (
         redirect.scheme != "https"
@@ -33,7 +41,7 @@ def main():
         cli.error("Choose a private directory outside the release checkout")
     if not args.apply:
         print(
-            "Would configure a single-tenant API, a dedicated ChatGPT client, and delegated read consent for one user."
+            f"Would configure a single-tenant API and dedicated connector with one user's grants: {scope_text}"
         )
         return
     tenant = azure("account", "show", "--subscription", c["subscription"])["tenantId"]
@@ -121,25 +129,43 @@ def main():
             adminConsentDescription="Allow this delegated KnownFaces operation: "
             + scope,
         )
-        for scope in ("read", "recognize", "manage")
+        for scope in ("read", "recognize", "manage", "intake", "label", "enroll")
     ]
     graph(
         "PATCH",
         "applications/" + api["id"],
         dict(
-            identifierUris=["api://" + api["appId"]],
             api=dict(requestedAccessTokenVersion=2, oauth2PermissionScopes=scopes),
         ),
     )
+    # ChatGPT sends the HTTPS MCP URL as resource and an api://-qualified scope.
+    # Register both on the same v2 API so Entra resolves them to the same audience.
+    identifiers = api.get("identifierUris", [])
+    required = ["api://" + api["appId"], f"https://{host}/mcp"]
+    if any(uri not in identifiers for uri in required):
+        graph(
+            "PATCH",
+            "applications/" + api["id"],
+            {"identifierUris": list(dict.fromkeys([*identifiers, *required]))},
+        )
+    redirects = (client.get("web") or {}).get("redirectUris", [])
     graph(
         "PATCH",
         "applications/" + client["id"],
         dict(
-            **({"web": {"redirectUris": [args.redirect]}} if args.redirect else {}),
+            **(
+                {"web": {"redirectUris": [*redirects, args.redirect]}}
+                if args.redirect and args.redirect not in redirects
+                else {}
+            ),
             requiredResourceAccess=[
                 {
                     "resourceAppId": api["appId"],
-                    "resourceAccess": [{"type": "Scope", "id": scopes[0]["id"]}],
+                    "resourceAccess": [
+                        {"type": "Scope", "id": scope["id"]}
+                        for scope in scopes
+                        if scope["value"].split(".")[-1] in requested
+                    ],
                 }
             ],
         ),
@@ -150,13 +176,20 @@ def main():
     for grant in grants["value"]:
         if (
             grant.get("principalId") != c["authorizedUser"]
-            or grant.get("scope") != "knownfaces.read"
+            or not set(grant.get("scope", "").split()).issubset(
+                {
+                    "knownfaces." + s
+                    for s in ("read", "intake", "recognize", "label", "enroll")
+                }
+                if args.workflow_scopes is not None
+                else {"knownfaces.read"}
+            )
             or grant.get("consentType") != "Principal"
         ):
             raise SystemExit(
                 "Unexpected existing consent; review access before proceeding"
             )
-    if grants.get("@odata.nextLink"):
+    if grants.get("@odata.nextLink") or len(grants["value"]) > 1:
         raise SystemExit("Unexpected number of delegated grants")
     if not grants["value"]:
         graph(
@@ -167,9 +200,20 @@ def main():
                 resourceId=rsp["id"],
                 consentType="Principal",
                 principalId=c["authorizedUser"],
-                scope="knownfaces.read",
+                scope=scope_text,
             ),
         )
+    elif set(grants["value"][0]["scope"].split()) != set(scope_text.split()):
+        graph(
+            "PATCH",
+            "oauth2PermissionGrants/" + grants["value"][0]["id"],
+            {"scope": scope_text},
+        )
+    if args.workflow_scopes is not None:
+        print(
+            "Workflow grants reconciled. Home permissions are controlled independently."
+        )
+        return
     policy = dict(
         resource="https://" + host + "/mcp",
         tenant_id=tenant,

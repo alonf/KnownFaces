@@ -8,6 +8,13 @@ action=${1:?} release=${2:?} stage=${3:?}
 base=/opt/knownfaces-home
 config=/etc/knownfaces
 install -d -m 700 "$base/releases" "$config"
+install -d -o 10001 -g 10001 -m 0700 "$config/receiver"
+install -d -o root -g 10001 -m 0750 "$config/review"
+sync_review_policy() {
+  [[ "$config/policy.json" -ef "$config/review/policy.json" ]] && return 0
+  ln -f "$config/policy.json" "$config/review/pending.json"
+  mv -Tf "$config/review/pending.json" "$config/review/policy.json"
+}
 exec 9>"$base/deploy.lock"
 flock -x 9
 if [[ $action != Install && ! -L $base/current ]]; then
@@ -22,14 +29,18 @@ import sys
 from knownfaces.remote_policy import RemotePolicy
 old=RemotePolicy.load("/policy.json")
 new=RemotePolicy.model_validate_json(sys.stdin.buffer.read())
-assert not (new.manage_enabled or new.recognize_enabled or new.snapshots)
-assert old.model_dump(exclude={"cameras","subjects"})==new.model_dump(exclude={"cameras","subjects"})
+assert not (new.manage_enabled or new.snapshots)
+assert not new.recognize_enabled or new.ring is not None
+mutable={"cameras","subjects","ring","recognize_enabled"}
+assert old.model_dump(exclude=mutable)==new.model_dump(exclude=mutable)
 ' < "$stage/policy.json"
   cp -p "$config/policy.json" "$config/previous.json"
   install -o 10001 -g 10001 -m 0400 "$stage/policy.json" "$config/pending.json"
   mv -f "$config/pending.json" "$config/policy.json"
+  sync_review_policy
   if ! compose up -d --no-deps --force-recreate --wait --wait-timeout 120 mcp; then
     mv -f "$config/previous.json" "$config/policy.json"
+    sync_review_policy
     compose up -d --no-deps --force-recreate --wait --wait-timeout 120 mcp
     exit 1
   fi
@@ -97,6 +108,7 @@ if [[ $action == Install ]]; then
   fi
 fi
 [[ -s $config/policy.json ]]
+sync_review_policy
 printf 'KF_IMAGE=%s\nKF_HCM_IMAGE=%s\n' "$image" "$hcm" > "$tmp/images.env"
 printf '%s\n' "$release" > "$tmp/commit"
 dst="$base/releases/$release"
