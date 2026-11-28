@@ -50,7 +50,11 @@ def register(tool, base, policy):
     @tool("knownfaces_app")
     def app_link() -> dict[str, Any]:
         """Return the owner's KnownFaces app link and required network."""
-        return {"appUrl": settings.app_origin, "networkRequirement": settings.network}
+        return {
+            "appUrl": settings.app_origin
+            + ("/photos" if settings.network == "internet" else ""),
+            "networkRequirement": settings.network,
+        }
 
     @tool("submit_photo")
     async def submit(

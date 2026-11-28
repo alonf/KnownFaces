@@ -30,7 +30,7 @@ old=RemotePolicy.load("/policy.json")
 new=RemotePolicy.model_validate_json(sys.stdin.buffer.read())
 assert not (new.manage_enabled or new.snapshots)
 assert not new.recognize_enabled or new.photo_review is not None
-mutable={"cameras","subjects","photo_review","recognize_enabled"}
+mutable={"cameras","subjects","photo_review","recognize_enabled","read_enabled"}
 assert old.model_dump(exclude=mutable)==new.model_dump(exclude=mutable)
 ' < "$stage/policy.json"
   cp -p "$config/policy.json" "$config/previous.json"

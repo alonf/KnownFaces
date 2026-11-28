@@ -5,6 +5,7 @@ import hashlib
 import sqlite3
 import json
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 from io import BytesIO
 
 import cv2
@@ -123,6 +124,7 @@ def authorize_row(db, policy, actor, sid):
     )
     if (
         not policy.photo_review
+        or UUID(str(sid)) in policy.photo_review.revoked_snapshots
         or photo["location"] != actor
         or actor != owner_id(policy)
     ):
@@ -146,8 +148,10 @@ def view(photo, review):
         status=photo["status"],
         people=json.loads(photo["observations"]),
         faces=json.loads(photo["face_results"]),
-        appUrl=review.app_origin,
-        reviewUrl=review.app_origin + "/?snapshot=" + photo["id"],
+        appUrl=review.app_origin + ("/photos" if review.network == "internet" else ""),
+        reviewUrl=review.app_origin
+        + ("/photos/" if review.network == "internet" else "/?snapshot=")
+        + photo["id"],
         networkRequirement=review.network,
     )
 

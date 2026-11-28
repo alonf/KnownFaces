@@ -22,3 +22,7 @@
 !knownfaces/static/app.js
 !knownfaces/static/index.html
 !knownfaces/static/style.css
+!browser
+!browser/package*.json
+!knownfaces/browser.py
+!knownfaces/static/review-auth.js

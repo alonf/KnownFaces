@@ -68,7 +68,7 @@ def main():
             "node",
             "/check.cjs",
         )
-    check("node", "--test", "gateway/gateway.test.cjs")
+    check("node", "--test", "gateway/gateway.test.cjs", "gateway/review-ui.test.cjs")
     check(
         "docker",
         "compose",

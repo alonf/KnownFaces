@@ -4,25 +4,15 @@ The AI agent obtains the original using its source connector and uploads it thro
 
 ## Setup
 
-Serve the signed-in home UI at an owner-configured private HTTPS address reachable from the operator's browser. The gateway continues to route only MCP and protected-resource discovery. Keep the local UI on port 8093 behind the home HTTPS endpoint. Add this object to the private home policy and set the existing top-level `recognize_enabled` if the pilot should return model results.
+The production review address is the same Azure HTTPS origin as the MCP endpoint. A link has the form `https://<site>/photos/<snapshot UUID>`. The same KnownFaces screen displays the numbered preview and labels after the authorized operator signs in with Entra. A stable link can outlive its data. Expiry, deletion, or local revocation removes access to metadata and image bytes. [Production setup, review gates and rollback](production-photo-release.md)
 
-```json
-"photo_review": {
-  "app_origin": "https://review.example.invalid",
-  "network": "home_or_vpn",
-  "permissions": ["intake"],
-  "retention_days": 7,
-  "max_snapshots": 256
-}
-```
-
-Apply it via the home installer's Policy action. Use the existing tenant configuration and private connector directory with `python -m scripts.configure_entra --config <operator.json> --private-dir <private-directory> --workflow-scopes intake recognize --apply`. Refresh the ChatGPT tool list and reauthorize for read, intake and recognition. Leave labeling, enrollment and management disabled for the first test. Removing a permission from the home policy revokes tool access even for an existing token. Removing the optional review object disables the workflow. The existing visit camera roles apply only to historical visit interpretation.
+The separate browser SPA requests only `knownfaces.photo.view`. The agent uses its own OAuth client and independently gated read, intake, recognition, label and enrollment tools. Initial production configuration grants labeling explicitly and leaves enrollment disabled. Use an intake token without the label scope for the denied-edit test. The existing local management interface and historical visit roles continue on the home host.
 
 ## Upload contract
 
 Call `submit_photo(imageBase64, eventId, capturedAt, cameraId?, recognize?)` over the existing OAuth-authenticated HTTPS MCP endpoint. Transfer the exact bytes programmatically as standard base64. Use a stable event key, the timezone-qualified capture time and optional source camera ID. Namespace event keys when one agent handles multiple producers. Preserve all three metadata values and the bytes for retries. A conflicting image or timestamp fails. Supply one JPEG or PNG, up to 4 MiB and 12 megapixels. URLs, attachment identifiers and data URI prefixes are invalid image inputs. Only consented references participate in matching. Intake alone returns a receipt. Intake plus recognition returns the observations and model results. No credential or image data is embedded in review links.
 
-Use `knownfaces_app` for the private app address, `review_photo` for results and `preview_photo` for numbered observations. Only the signed-in home administrator for the snapshot owner can load its marked image in the UI. Label a selected observation or an explicit box in orientation-corrected original pixels using `label_person`. Confirm ambiguous targets first. Label corrections and removals require the label grant. Enrollment via `enroll_face` separately requires a selected usable face, owner approval, subject opt-in and the enrollment grant. Reanalysis with `analyze_photo` preserves the snapshot and observation IDs. A label on a back-facing person creates no biometric reference.
+Use `knownfaces_app` for the private app address, `review_photo` for results and `preview_photo` for numbered observations. The remote photo screen requires the configured Entra account and browser client on every data request. Local administration keeps its existing session. Label a selected observation or an explicit box in orientation-corrected original pixels using `label_person`. Confirm ambiguous targets first. Label corrections and removals require the label grant. Enrollment via `enroll_face` separately requires a selected usable face, owner approval, subject opt-in and the enrollment grant. Reanalysis with `analyze_photo` preserves the snapshot and observation IDs. A label on a back-facing person creates no biometric reference.
 
 The agent sends urgent alerts immediately. For ordinary events first call `submit_photo(recognize=false)`. Keep the original image and saved receipt. Pass the receipt snapshot ID and original event-received and photo-available timestamps to `prepare_photo_alert`. Send with the returned delivery key. Acknowledge the send with `photo_alert_delivery` using the receipt’s camera and event IDs. Keep an independent overall deadline in the caller. The default recognition budget is 10 seconds and the overall budget is 20 seconds. On timeout send the retained original and saved review link once, using the same delivery key. If recognition or the alert service is unavailable, use the agent’s own durable event deduplication and remaining deadline. Never send a second push solely for a late result.
 

@@ -22,7 +22,7 @@ class EntraVerifier:
             lifespan=300,
         )
 
-    def verify(self, token):
+    def verify(self, token, *, client_id=None):
         header = jwt.get_unverified_header(token)
         kid = header.get("kid")
         if (
@@ -57,7 +57,7 @@ class EntraVerifier:
         expected = {
             "tid": str(self.policy.tenant_id),
             "ver": "2.0",
-            "azp": str(self.policy.connector_id),
+            "azp": str(client_id or self.policy.connector_id),
             "oid": str(self.policy.authorized_user_oid),
         }
         if (

@@ -64,19 +64,37 @@ function portrait(sample) {
 function date(time) {
   return time ? new Date(time).toLocaleString() : "No camera sightings";
 }
+function showPhoto(review, previewUrl) {
+    el("photo-review").hidden = false;
+    el("photo-preview").src = previewUrl;
+    el("photo-event").textContent = [review.cameraId, date(review.capturedAt), review.status].join(" · ");
+    const selection = el("photo-selection");
+    selection.setAttribute("width", 0);
+    el("photo-overlay").setAttribute("viewBox", [0,0,review.width,review.height].join(" "));
+    el("photo-people").replaceChildren(...review.people.map((p,index) => {
+      const row = document.createElement("li");
+      const button = text("button", [
+        "Person " + (index + 1),
+        p.ownerLabel ? "Owner label: " + p.ownerLabel : "Unlabeled",
+        p.modelMatch ? "Model match: " + p.modelMatch.name : p.modelResult.replaceAll("_", " "),
+      ].join(" · "));
+      button.type = "button";
+      button.setAttribute("aria-pressed", "false");
+      button.onclick = () => {
+        for (const other of el("photo-people").querySelectorAll("button")) other.setAttribute("aria-pressed", String(other === button));
+        ["x","y","width","height"].forEach((attr,i) => selection.setAttribute(attr,p.box[i]));
+      };
+      row.append(button);
+      return row;
+    }));
+}
 async function list(more = false) {
   const snapshot = new URLSearchParams(location.search).get("snapshot");
   if (snapshot && !more) {
     const url = "/v1/photo-review/" + encodeURIComponent(snapshot);
     const review = await api(url);
     signed(true);
-    el("photo-review").hidden = false;
-    el("photo-preview").src = url + "/preview";
-    el("photo-event").textContent = [review.cameraId, date(review.capturedAt), review.status].join(" · ");
-    el("photo-people").replaceChildren(...review.people.map(p => text("li", [
-      p.ownerLabel ? "Owner label: " + p.ownerLabel : "Unlabeled",
-      p.modelMatch ? "Model match: " + p.modelMatch.name : p.modelResult.replaceAll("_", " "),
-    ].join(" · "))));
+    showPhoto(review, url + "/preview");
     return;
   }
   const query = new URLSearchParams({ cursor: more ? cursor : "" });
@@ -246,6 +264,6 @@ enroll.onsubmit = run(async () => {
   await list();
   message("Reference saved.");
 });
-list().catch((e) => {
+(document.body.classList.contains("remote-review") ? openRemotePhoto() : list()).catch((e) => {
   if (e.message !== "Sign in") message(e.message);
 });

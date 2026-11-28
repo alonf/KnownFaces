@@ -23,7 +23,23 @@ def main():
         choices=["intake", "recognize", "label", "enroll"],
         help="Explicitly reconcile this user's photo workflow grants. An empty list restores read-only.",
     )
+    cli.add_argument(
+        "--production-review",
+        action="store_true",
+        help="Configure the dedicated single-user browser SPA and write a proposed production home policy",
+    )
+    cli.add_argument(
+        "--home-policy",
+        type=Path,
+        help="Private copy of the installed policy, including existing owner mappings",
+    )
     args = cli.parse_args()
+    if args.production_review and (
+        args.workflow_scopes is None or not args.home_policy
+    ):
+        cli.error(
+            "--production-review needs --home-policy and explicit --workflow-scopes"
+        )
     c = config(args.config)
     requested = {"read", *(args.workflow_scopes or [])}
     scope_text = " ".join("knownfaces." + s for s in sorted(requested))
@@ -43,6 +59,10 @@ def main():
         print(
             f"Would configure a single-tenant API and dedicated connector with one user's grants: {scope_text}"
         )
+        if args.production_review:
+            print(
+                "Would configure a separate PKCE browser client, HTTPS /photos/auth redirect and single-user knownfaces.photo.view grant."
+            )
         return
     tenant = azure("account", "show", "--subscription", c["subscription"])["tenantId"]
     host = azure(
@@ -119,6 +139,18 @@ def main():
         )
 
     api, client = application("api"), application("chatgpt")
+    if args.production_review:
+        from knownfaces.remote_policy import RemotePolicy
+
+        installed = RemotePolicy.load(args.home_policy)
+        if (
+            str(installed.api_id) != api["appId"]
+            or str(installed.connector_id) != client["appId"]
+            or str(installed.tenant_id) != tenant
+            or str(installed.authorized_user_oid) != c["authorizedUser"]
+            or installed.resource != f"https://{host}/mcp"
+        ):
+            raise SystemExit("Installed policy disagrees with target")
     scopes = [
         dict(
             id=str(uuid5(UUID(api["appId"]), scope)),
@@ -129,7 +161,15 @@ def main():
             adminConsentDescription="Allow this delegated KnownFaces operation: "
             + scope,
         )
-        for scope in ("read", "recognize", "manage", "intake", "label", "enroll")
+        for scope in (
+            "read",
+            "recognize",
+            "manage",
+            "intake",
+            "label",
+            "enroll",
+            "photo.view",
+        )
     ]
     graph(
         "PATCH",
@@ -208,6 +248,67 @@ def main():
             "PATCH",
             "oauth2PermissionGrants/" + grants["value"][0]["id"],
             {"scope": scope_text},
+        )
+    if args.production_review:
+        browser = application("photo-review")
+        redirect_uri = f"https://{host}/photos/auth"
+        if (
+            (browser.get("passwordCredentials") or browser.get("keyCredentials"))
+            or (browser.get("web") or {}).get("redirectUris")
+            or set((browser.get("spa") or {}).get("redirectUris", [])) - {redirect_uri}
+        ):
+            raise SystemExit("Unexpected browser credentials or redirect bindings")
+        photo_scope = "knownfaces.photo.view"
+        scope_id = next(s["id"] for s in scopes if s["value"] == photo_scope)
+        graph(
+            "PATCH",
+            "applications/" + browser["id"],
+            {
+                "spa": {"redirectUris": [redirect_uri]},
+                "isFallbackPublicClient": False,
+                "requiredResourceAccess": [
+                    {
+                        "resourceAppId": api["appId"],
+                        "resourceAccess": [{"type": "Scope", "id": scope_id}],
+                    }
+                ],
+            },
+        )
+        bsp = principal(browser)
+        existing = graph(
+            "GET",
+            "oauth2PermissionGrants?"
+            + urlencode({"$filter": f"clientId eq '{bsp['id']}'"}),
+        )
+        expected = {
+            "clientId": bsp["id"],
+            "resourceId": rsp["id"],
+            "consentType": "Principal",
+            "principalId": c["authorizedUser"],
+            "scope": photo_scope,
+        }
+        if existing.get("@odata.nextLink") or any(
+            any(row.get(k) != v for k, v in expected.items())
+            for row in existing["value"]
+        ):
+            raise SystemExit("Unexpected existing browser grants")
+        if not existing["value"]:
+            graph("POST", "oauth2PermissionGrants", expected)
+        policy = installed.model_dump(mode="json")
+        policy.update(read_enabled=True, recognize_enabled="recognize" in requested)
+        policy["photo_review"] = (policy.get("photo_review") or {}) | {
+            "network": "internet",
+            "app_origin": f"https://{host}",
+            "browser_client_id": browser["appId"],
+            "permissions": sorted(requested & {"intake", "label", "enroll"}),
+        }
+        output = dest / "production-policy.json"
+        validated = RemotePolicy.model_validate(policy)
+        with tempfile.NamedTemporaryFile(mode="w", dir=dest, delete=False) as file:
+            file.write(validated.model_dump_json(indent=2))
+        os.replace(file.name, output)
+        print(
+            "Prepared private production-policy.json. Install it separately on the reviewed home release."
         )
     if args.workflow_scopes is not None:
         print(

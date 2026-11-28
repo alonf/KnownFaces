@@ -19,7 +19,7 @@ from .remote_oauth import EntraVerifier
 from .remote_policy import RemotePolicy
 from .remote_store import RemoteStore
 from .vision import Vision
-from . import photo_tools
+from . import browser, photo_tools
 
 SCOPES = {
     "visit_history": "knownfaces.read",
@@ -150,7 +150,8 @@ def build_remote(policy, store, verifier):
         )
 
     if policy.photo_review:
-        photo_tools.register(tool, store, policy)
+        photos = photo_tools.register(tool, store, policy)
+    web = bool(policy.photo_review and policy.photo_review.network == "internet")
     host = urlsplit(policy.resource).netloc
     transport = mcp.streamable_http_app(
         json_response=True,
@@ -172,6 +173,9 @@ def build_remote(policy, store, verifier):
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
+    if web:
+        browser.register(app, policy, photos, verifier, store.audit)
+
     @app.get(METADATA)
     @app.get(METADATA + "/mcp")
     def metadata():
@@ -187,10 +191,12 @@ def build_remote(policy, store, verifier):
     @app.middleware("http")
     async def protect(request: Request, call_next):
         path = request.scope["path"]
+        is_browser = web and browser.ROUTE.fullmatch(path) is not None
+        if is_browser and (request.method != "GET" or request.scope["query_string"]):
+            return JSONResponse({"error": "not_found"}, 404)
         if (
-            path not in {"/mcp", METADATA, METADATA + "/mcp"}
-            or request.scope["raw_path"] != path.encode()
-        ):
+            not is_browser and path not in {"/mcp", METADATA, METADATA + "/mcp"}
+        ) or request.scope["raw_path"] != path.encode():
             return JSONResponse({"error": "not_found"}, 404)
         if request.headers.get("host") != host:
             return JSONResponse({"error": "invalid_host"}, 421)
@@ -233,6 +239,12 @@ def build_remote(policy, store, verifier):
                     {"error": "insufficient_scope"}, 403, headers=headers
                 )
         response = await call_next(request)
+        if is_browser:
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self' https://login.microsoftonline.com; frame-src https://login.microsoftonline.com 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            )
         response.headers["Cache-Control"] = "no-store"
         return response
 

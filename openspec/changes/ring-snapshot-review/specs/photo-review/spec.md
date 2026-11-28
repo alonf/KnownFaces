@@ -44,3 +44,14 @@ The service SHALL accept image bytes with an intake grant independently of the s
 #### Scenario: Recognition budget expires after intake
 - **WHEN** the caller has saved the photo and the recognition budget expires
 - **THEN** the caller sends the retained original image and exact saved review link once, even when recognition never started
+
+### Requirement: Internet photo review
+The service SHALL provide a stable Azure HTTPS deep link per saved photo and reuse the existing review screen. It SHALL independently authorize metadata and preview reads for the configured browser client, tenant, user, API audience and view scope while leaving administration local.
+
+#### Scenario: Cellular sign-in
+- **WHEN** the authorized operator opens a snapshot link on cellular and signs in with Entra
+- **THEN** the same snapshot and its selectable marked people are displayed without a VPN
+
+#### Scenario: Withdrawn access
+- **WHEN** another user requests the metadata or preview, or the snapshot has expired, been deleted or been revoked
+- **THEN** the service withholds the protected content even if the URL is known

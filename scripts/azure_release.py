@@ -83,12 +83,12 @@ SAFE_FIELDS = {
 }
 
 
-def activation_only(change):
+def activation_only(change, target="synthetic"):
     """Compare full provider snapshots. A pilot may open only the three activation switches."""
     before, after = (copy.deepcopy(change.get(key)) for key in ("before", "after"))
     for snapshot, network, access, state in (
         (before, "Disabled", "Deny", "blocked"),
-        (after, "Enabled", "Allow", "synthetic"),
+        (after, "Enabled", "Allow", target),
     ):
         props = (snapshot or {}).get("properties", {})
         child = change["resourceId"].lower().endswith("/config/web")
@@ -109,6 +109,68 @@ def activation_only(change):
             raise ValueError("Cannot verify predicted activation switches")
         flags[0]["value"] = None
         settings.sort(key=lambda item: item["name"])
+    if before != after:
+        raise ValueError("Activation has unrelated changes")
+
+
+def production_activation(change, settings, target):
+    """Prove the final switch against the effective settings omitted from ARM's before image."""
+    before, after = (copy.deepcopy(change[key]) for key in ("before", "after"))
+    old, new = before["properties"], after["properties"]
+    if change["resourceId"].lower().endswith("/config/web"):
+        if (
+            old.get("ipSecurityRestrictionsDefaultAction") != "Deny"
+            or new.get("ipSecurityRestrictionsDefaultAction") != "Allow"
+        ):
+            raise ValueError("Expected the reviewed web access switch")
+        if any(
+            cfg.get("scmIpSecurityRestrictionsDefaultAction") != "Deny"
+            or cfg.get("httpLoggingEnabled") is not False
+            or cfg.get("requestTracingEnabled") is True
+            or cfg.get("detailedErrorLoggingEnabled") is True
+            for cfg in (old, new)
+        ):
+            raise ValueError("Unexpected diagnostic or SCM settings")
+        expected = {s["name"]: s["value"] for s in new.get("appSettings", [])}
+        if (
+            not settings
+            or settings.get("KF_EDGE_STATE") != "blocked"
+            or expected != settings | {"KF_EDGE_STATE": target}
+        ):
+            raise ValueError("Effective blocked settings disagree with activation")
+        if (
+            "appSettings" in old
+            and {s["name"]: s["value"] for s in old["appSettings"]} != settings
+        ):
+            raise ValueError("ARM and live settings disagree")
+        for cfg in (old, new):
+            cfg.pop("appSettings", None)
+            cfg.pop("ipSecurityRestrictionsDefaultAction")
+            # App Service synthesizes a final default rule when no custom rules exist.
+            rules = cfg.pop("ipSecurityRestrictions", [])
+            if any(
+                rule.get("ipAddress") != "Any"
+                or rule.get("priority") != 2147483647
+                or rule.get("action") not in {"Allow", "Deny"}
+                for rule in rules
+            ):
+                raise ValueError("Unexpected custom ingress rule")
+    else:
+        if (
+            old.pop("publicNetworkAccess", None) != "Disabled"
+            or new.pop("publicNetworkAccess", None) != "Enabled"
+        ):
+            raise ValueError("Expected the reviewed public access switch")
+        # App Service echoes these two Linux-irrelevant platform defaults on PUT.
+        for key, default in (
+            ("localMySqlEnabled", False),
+            ("netFrameworkVersion", "v4.0"),
+        ):
+            if (
+                key not in old.get("siteConfig", {})
+                and new.get("siteConfig", {}).get(key) == default
+            ):
+                del new["siteConfig"][key]
     if before != after:
         raise ValueError("Activation has unrelated changes")
 
@@ -214,7 +276,7 @@ def review_generated_fields(change, kind, inputs):
 def require_closed_site(kind, change, inputs):
     if (
         not inputs.get("template")
-        or inputs["state"] == "synthetic"
+        or inputs["state"] in {"synthetic", "production", "rollback"}
         or change["changeType"] == "NoChange"
     ):
         return
@@ -258,6 +320,50 @@ def inspect_plan(raw, inputs):
         parts = rid.removeprefix(prefix).split("/")
         kind = "/".join([parts[0], *parts[1::2]])
         effect = change["changeType"]
+        # This upgrade only owns the site and its web config. ARM returns equal
+        # before/after snapshots for the three existing infrastructure parents.
+        if inputs["state"] in {
+            "production",
+            "production-blocked",
+            "rollback-blocked",
+            "rollback",
+        }:
+            site_id = (
+                prefix
+                + "microsoft.web/sites/"
+                + inputs["parameters"]["siteName"].lower()
+            )
+            if (
+                effect == "Ignore"
+                and rid.startswith(prefix)
+                and not change.get("delta")
+                and change.get("before") == change.get("after")
+                and not change.get("diagnostics")
+                and not change.get("unsupportedReason")
+                and (
+                    re.fullmatch(
+                        r"microsoft\.relay/namespaces/kf-[a-z0-9]{13}",
+                        rid.removeprefix(prefix),
+                    )
+                    or re.fullmatch(
+                        r"microsoft\.storage/storageaccounts/kf[a-z0-9]{13}",
+                        rid.removeprefix(prefix),
+                    )
+                    or rid
+                    == prefix
+                    + "microsoft.web/serverfarms/"
+                    + inputs["parameters"]["siteName"].lower()
+                    + "-plan"
+                )
+            ):
+                continue
+            if rid not in {site_id, site_id + "/config/web"} or effect not in {
+                "Modify",
+                "NoChange",
+            }:
+                raise ValueError(
+                    "Production review release must update only the existing site and web config"
+                )
         if (
             rid.startswith(prefix)
             and effect == "Ignore"
@@ -288,7 +394,7 @@ def inspect_plan(raw, inputs):
         ):
             raise ValueError("Unexpected resource, scope or change type")
         if (
-            inputs["state"] == "synthetic"
+            inputs["state"] in {"synthetic", "production", "rollback"}
             and effect != "NoChange"
             and (
                 effect != "Modify"
@@ -301,8 +407,18 @@ def inspect_plan(raw, inputs):
         if effect in {"Create", "Modify"} and not isinstance(change.get("after"), dict):
             raise ValueError("Missing full predicted resource")
         require_closed_site(kind, change, inputs)
-        if inputs["state"] == "synthetic" and effect == "Modify":
-            activation_only(change)
+        if (
+            inputs["state"] in {"synthetic", "production", "rollback"}
+            and effect == "Modify"
+        ):
+            if inputs["state"] == "synthetic":
+                activation_only(change)
+            else:
+                production_activation(
+                    change,
+                    inputs.get("live_settings"),
+                    "synthetic" if inputs["state"] == "rollback" else "production",
+                )
         inspected, proofs = review_generated_fields(change, kind, inputs)
         if re.search(
             r"\[\s*[a-z][\w.]*\s*\(|\*{4,}|<redacted>", json.dumps(inspected), re.I
@@ -335,7 +451,7 @@ def inspect_plan(raw, inputs):
                 **({"verified_template_inputs": proofs} if proofs else {}),
             }
         )
-    if inputs["state"] == "synthetic" and {
+    if inputs["state"] in {"synthetic", "production", "rollback"} and {
         item["type"] for item in reviewed if item["effect"] == "Modify"
     } != (
         {"microsoft.web/sites", "microsoft.web/sites/config"}
@@ -507,10 +623,29 @@ def main():
             "provision-foundation",
             "provision-blocked",
             "activate-synthetic",
+            "block-production",
+            "activate-production",
+            "block-rollback",
+            "activate-rollback",
         ],
     )
     cli.add_argument(
-        "--target", choices=["foundation", "blocked", "synthetic"], default="blocked"
+        "--target",
+        choices=[
+            "foundation",
+            "blocked",
+            "synthetic",
+            "production-blocked",
+            "production",
+            "rollback-blocked",
+            "rollback",
+        ],
+        default="blocked",
+    )
+    cli.add_argument(
+        "--baseline",
+        type=Path,
+        help="Operator-only saved gateway hashes and loader for rollback",
     )
     cli.add_argument("--record", type=Path)
     cli.add_argument("--approved", type=Path)
@@ -538,6 +673,10 @@ def main():
         if not applying
         else {
             "activate-synthetic": "synthetic",
+            "activate-production": "production",
+            "block-production": "production-blocked",
+            "block-rollback": "rollback-blocked",
+            "activate-rollback": "rollback",
             "provision-blocked": "blocked",
             "provision-foundation": "foundation",
         }[args.operation]
@@ -550,17 +689,60 @@ def main():
         return run([*az, *command, "--subscription", sub, "--only-show-errors"])
 
     _, package_sha, code_sha = package()
+    rollback = state in {"rollback", "rollback-blocked"}
+    if bool(args.baseline) != rollback:
+        cli.error(
+            "Rollback requires its independently reviewed baseline and only rollback accepts one"
+        )
+    if rollback:
+        baseline = json.loads(args.baseline.read_bytes())
+        if set(baseline) != {
+            "site",
+            "subscription",
+            "resourceGroup",
+            "packageSha",
+            "gatewaySha",
+            "loaderBase64",
+        } or (
+            baseline["site"] != site
+            or baseline["subscription"] != sub
+            or baseline["resourceGroup"] != group
+            or not all(
+                re.fullmatch("[a-f0-9]{64}", baseline[k])
+                for k in ("packageSha", "gatewaySha")
+            )
+        ):
+            cli.error("Rollback baseline mismatch")
+        package_sha, code_sha = baseline["packageSha"], baseline["gatewaySha"]
     with tempfile.TemporaryDirectory() as temp:
         template = Path(temp) / "template.json"
-        run([bicep(), "build", "infra/main.bicep", "--outfile", str(template)])
+        production_release = rollback or state in {"production", "production-blocked"}
+        run(
+            [
+                bicep(),
+                "build",
+                "infra/review-edge.bicep" if production_release else "infra/main.bicep",
+                "--outfile",
+                str(template),
+            ]
+        )
         params = {
             "siteName": site,
             "location": location,
-            "edgeState": "synthetic" if state == "synthetic" else "blocked",
+            "edgeState": state
+            if state in {"synthetic", "production", "rollback"}
+            else "blocked",
             "attachRelay": state != "foundation",
             "packageSha": package_sha,
             "gatewaySha": code_sha,
         }
+        if production_release:
+            del params["attachRelay"]
+        if rollback:
+            params.update(
+                loaderBase64=baseline["loaderBase64"],
+                edgeState="synthetic" if state == "rollback" else "blocked",
+            )
         inputs = {
             "commit": commit,
             "group_id": f"/subscriptions/{sub}/resourceGroups/{group}",
@@ -582,7 +764,7 @@ def main():
                 for k, v in params.items()
             ],
         ]
-        if applying and state == "synthetic":
+        if applying and state in {"synthetic", "production", "rollback"}:
             account = blocked_package_account(azure, group, site)
             verify_relay(azure, group, site, sub)
             blob = Path(temp) / "verified.zip"
@@ -621,7 +803,78 @@ def main():
                 "json",
             )
         )
+        if production_release:
+            site_id = f"/subscriptions/{sub}/resourceGroups/{group}/providers/Microsoft.Web/sites/{site}"
+            logs = json.loads(
+                azure(
+                    "rest",
+                    "--method",
+                    "get",
+                    "--url",
+                    "https://management.azure.com"
+                    + site_id
+                    + "/config/logs?api-version=2024-11-01",
+                    "-o",
+                    "json",
+                )
+            )["properties"]
+            if any(
+                v.get("enabled")
+                for v in logs.get("httpLogs", {}).values()
+                if isinstance(v, dict)
+            ) or any(
+                logs.get(k, {}).get("enabled")
+                for k in ("detailedErrorMessages", "failedRequestsTracing")
+            ):
+                raise SystemExit(
+                    "Disable HTTP logging and diagnostics before production release"
+                )
+            diag = json.loads(
+                azure(
+                    "monitor",
+                    "diagnostic-settings",
+                    "list",
+                    "--resource",
+                    site_id,
+                    "-o",
+                    "json",
+                )
+            )
+            for dest in diag if isinstance(diag, list) else diag["value"]:
+                if any(log.get("enabled") for log in dest.get("logs", [])):
+                    raise SystemExit(
+                        "Review site diagnostic exports before production release"
+                    )
+        if production_release:
+            settings = json.loads(
+                azure(
+                    "webapp",
+                    "config",
+                    "appsettings",
+                    "list",
+                    "-g",
+                    group,
+                    "-n",
+                    site,
+                    "-o",
+                    "json",
+                )
+            )
+            inputs["live_settings"] = {item["name"]: item["value"] for item in settings}
+            if set(inputs["live_settings"]) != {
+                "KF_PACKAGE_LOADER",
+                "KF_EDGE_STATE",
+                "KF_GATEWAY_SHA",
+                "KF_PACKAGE_URL",
+                "KF_PACKAGE_SHA",
+                "WEBSITES_ENABLE_APP_SERVICE_STORAGE",
+            }:
+                raise SystemExit(
+                    "Unexpected live settings; capture and review before replacing them"
+                )
         manifest = inspect_plan(raw, inputs)
+        if production_release:
+            manifest["previous_settings_sha"] = digest(inputs["live_settings"])
         seal = digest(manifest)
         if applying:
             original = json.loads(args.approved.read_bytes())

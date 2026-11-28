@@ -219,3 +219,12 @@ dialog .notice {
     height: 130px;
   }
 }
+
+.remote-review #signin, .remote-review #directory > :not(#photo-review) { display: none; }
+#photo-preview { max-width: 100%; }
+
+.photo-frame { position: relative; width: fit-content; max-width: 100%; }
+.photo-frame img { display: block; height: auto; }
+.photo-frame svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#photo-selection { fill: none; stroke: #ffdc49; stroke-width: 4; vector-effect: non-scaling-stroke; }
+#photo-people button[aria-pressed="true"] { outline: 2px solid currentColor; }

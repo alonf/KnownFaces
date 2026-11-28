@@ -6,12 +6,12 @@ on:
         type: choice
         required: true
         default: preview
-        options: [preview, provision-foundation, provision-blocked, publish-gateway, activate-synthetic]
+        options: [preview, provision-foundation, provision-blocked, publish-gateway, activate-synthetic, block-production, activate-production]
       preview_target:
         description: Target state for a preview
         type: choice
         default: blocked
-        options: [foundation, blocked, synthetic]
+        options: [foundation, blocked, synthetic, production-blocked, production]
       reviewed_run:
         description: Prior successful preview run ID for apply
         type: string

@@ -16,7 +16,7 @@ def publish(manifest, approved, azure, group, site, directory):
     payload, sha, code_sha = package()
     if (
         digest(manifest) != approved
-        or manifest["state"] != "blocked"
+        or manifest["state"] not in {"blocked","production-blocked"}
         or manifest["package_sha"] != sha
         or manifest["gateway_sha"] != code_sha
     ):

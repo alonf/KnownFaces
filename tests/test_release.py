@@ -167,3 +167,33 @@ def test_publication_requires_blocked_site(access, tmp_path):
         publish(manifest, digest(manifest), azure, "group", "site", tmp_path)
         assert calls.count(("webapp", "config", "show")) == 2
         assert calls.count(("storage", "blob", "upload")) == 1
+
+
+def test_production_activation_requires_exact_blocked_package():
+    from scripts.azure_release import production_activation
+
+    old = dict(
+        ipSecurityRestrictionsDefaultAction="Deny",
+        scmIpSecurityRestrictionsDefaultAction="Deny",
+        httpLoggingEnabled=False,
+    )
+    live = {"KF_EDGE_STATE": "blocked", "KF_PACKAGE_SHA": "reviewed"}
+    after = dict(
+        old,
+        ipSecurityRestrictionsDefaultAction="Allow",
+        appSettings=[
+            {"name": "KF_EDGE_STATE", "value": "production"},
+            {"name": "KF_PACKAGE_SHA", "value": "reviewed"},
+        ],
+    )
+    change = {
+        "resourceId": "/config/web",
+        "before": {"properties": old},
+        "after": {"properties": after},
+    }
+    production_activation(change, live, "production")
+    with pytest.raises(ValueError):
+        production_activation(change, live | {"KF_PACKAGE_SHA": "other"}, "production")
+    after["requestTracingEnabled"] = True
+    with pytest.raises(ValueError):
+        production_activation(change, live, "production")

@@ -81,6 +81,15 @@ def flow(tmp_path, monkeypatch, request):
             "photo_review": {
                 "app_origin": "https://review.example.invalid",
                 "permissions": ["intake", "label", "enroll"],
+                **(
+                    {
+                        "network": "internet",
+                        "app_origin": old.resource.removesuffix("/mcp"),
+                        "browser_client_id": "d8704786-d505-4a39-b3a1-4e18c82f9931",
+                    }
+                    if getattr(request, "param", None) == "internet"
+                    else {}
+                ),
             },
         }
     )
@@ -120,6 +129,8 @@ def flow(tmp_path, monkeypatch, request):
                 return {"error": result["content"][0]["text"]}
             return result.get("structuredContent") or result["content"]
 
+        invoke.http = remote
+        invoke.token = token
         invoke.remote_app = remote.app
         invoke.bearer = token(scopes)
         yield invoke, ui, db, policyfile
@@ -592,3 +603,82 @@ def test_ambiguous_face_and_detector_failure(flow, monkeypatch):
     monkeypatch.setattr(photo_store, "body_boxes", unavailable)
     result = invoke("submit_photo", upload("back"))
     assert result["status"] == "failed" and result["reviewUrl"]
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_internet_snapshot_authorization(flow):
+    from uuid import UUID, uuid4
+
+    invoke, _, store, path = flow
+    policy = RemotePolicy.load(path)
+    saved = invoke("submit_photo", upload("face"))
+    sid = saved["snapshotId"]
+    assert saved["reviewUrl"] == policy.resource.removesuffix("/mcp") + "/photos/" + sid
+    assert saved == invoke("submit_photo", upload("face"))
+    http = invoke.http
+    page = http.get(saved["reviewUrl"])
+    assert (
+        page.status_code == 200
+        and 'class="remote-review"' in page.text
+        and "photo-preview" in page.text
+    )
+    assert (
+        "no-store" in page.headers["cache-control"]
+        and http.get("/photos/auth").status_code == 200
+    )
+    client = str(policy.photo_review.browser_client_id)
+
+    def auth(scope="knownfaces.photo.view", **kw):
+        return {
+            "Authorization": "Bearer " + invoke.token(scope, **({"azp": client} | kw))
+        }
+
+    good = auth()
+    for endpoint in ("/v1/photo-review/" + sid, "/v1/photo-review/" + sid + "/preview"):
+        assert http.get(endpoint).status_code == 401
+        for claim in ("oid", "azp", "tid", "aud", "iss"):
+            assert (
+                http.get(endpoint, headers=auth(**{claim: str(uuid4())})).status_code
+                == 401
+            )
+        assert http.get(endpoint, headers=auth("knownfaces.read")).status_code == 403
+        assert (
+            http.get(endpoint, headers=auth(azp=str(policy.connector_id))).status_code
+            == 401
+        )
+        r = http.get(endpoint, headers=good)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        if endpoint.endswith("preview"):
+            assert r.headers["content-type"] == "image/jpeg"
+        else:
+            assert r.json()["people"] == saved["people"]
+    assert http.post("/mcp", headers=good, json={}).status_code == 401
+    for blocked in (
+        "/v1/people",
+        "/v1/references",
+        "/login",
+        "/v1/samples/test/crop",
+        "/static/index.html",
+    ):
+        assert http.get(blocked, headers=good).status_code == 404
+    assert http.post("/v1/photo-review/" + sid, headers=good).status_code == 404
+    from knownfaces.photo_store import PhotoStore, owner_id
+
+    actor = owner_id(policy)
+    revoked = policy.model_copy(
+        update={
+            "photo_review": policy.photo_review.model_copy(
+                update={"revoked_snapshots": {UUID(sid)}}
+            )
+        }
+    )
+    from knownfaces.store import Missing
+
+    with pytest.raises(Missing):
+        PhotoStore(store.path, None, revoked).read(actor, sid, True)
+    with store.connection(write=True) as db:
+        db.execute("UPDATE ring_photos SET expires='2000' WHERE id=?", (sid,))
+    assert (
+        http.get("/v1/photo-review/" + sid + "/preview", headers=good).status_code
+        == 404
+    )

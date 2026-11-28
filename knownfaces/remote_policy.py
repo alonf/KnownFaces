@@ -15,7 +15,9 @@ class StrictModel(BaseModel):
 
 class PhotoPolicy(StrictModel):
     app_origin: str
-    network: Literal["home_or_vpn", "vpn"] = "home_or_vpn"
+    revoked_snapshots: frozenset[UUID] = frozenset()
+    browser_client_id: UUID | None = None
+    network: Literal["internet", "home_or_vpn", "vpn"] = "home_or_vpn"
     permissions: frozenset[Literal["intake", "label", "enroll"]] = frozenset()
     retention_days: int = Field(default=7, ge=1, le=7)
     max_snapshots: int = Field(default=256, ge=1, le=1000)
@@ -57,6 +59,7 @@ class RemotePolicy(StrictModel):
     api_id: UUID
     connector_id: UUID
     authorized_user_oid: UUID
+    read_enabled: bool = True
     recognize_enabled: bool = False
     manage_enabled: bool = False
     # Keys are actual owner-supplied camera IDs, never display-name heuristics.
@@ -78,6 +81,16 @@ class RemotePolicy(StrictModel):
             or self.resource != f"https://{url.netloc}/mcp"
         ):
             raise ValueError("resource must be the canonical HTTPS /mcp URL")
+        review = self.photo_review
+        if review and review.network == "internet":
+            if (
+                not review.browser_client_id
+                or review.browser_client_id in {self.api_id, self.connector_id}
+                or review.app_origin != self.resource.removesuffix("/mcp")
+            ):
+                raise ValueError(
+                    "Internet review requires the canonical origin and a dedicated browser client"
+                )
         if self.api_id == self.connector_id:
             raise ValueError(
                 "The resource and OAuth client need distinct registrations"
@@ -114,7 +127,7 @@ class RemotePolicy(StrictModel):
 
     @property
     def enabled_scopes(self):
-        scopes = {"knownfaces.read"}
+        scopes = {"knownfaces.read"} if self.read_enabled else set()
         if self.photo_review:
             scopes.update("knownfaces." + p for p in self.photo_review.permissions)
         if self.recognize_enabled:
