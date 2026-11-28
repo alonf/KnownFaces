@@ -32,7 +32,9 @@ def check_standalone_review_policy():
         path = settings["environment"][variable]
         mount, = (v for v in settings["volumes"] if v["target"] == path)
         assert mount["type"] == "bind" and Path(mount["source"]) == source
-        assert mount["read_only"] and not mount["bind"]["create_host_path"]
+        assert mount["read_only"]
+        # Compose versions may omit false defaults in normalized JSON.
+        assert not mount.get("bind", {}).get("create_host_path", False)
 
 
 def main():
