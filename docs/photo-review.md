@@ -8,6 +8,12 @@ The production review address is the same Azure HTTPS origin as the MCP endpoint
 
 The separate browser SPA requests only `knownfaces.photo.view`. The agent uses its own OAuth client and independently gated read, intake, recognition, label and enrollment tools. Initial production configuration grants labeling explicitly and leaves enrollment disabled. Use an intake token without the label scope for the denied-edit test. The existing local management interface and historical visit roles continue on the home host.
 
+For a standalone installation using `compose.yaml`, set `KF_REMOTE_POLICY_FILE` to the absolute path of the private policy and use the same Compose project name as the existing gallery. The remote override mounts that file read-only into the local app and the MCP service. After replacing the file atomically, recreate both containers to pick up the new file binding. This command preserves the named gallery volume. The managed home VM uses the installer and rollback procedure in the production runbook.
+
+```sh
+docker compose -f compose.yaml -f deploy/remote.compose.yaml --profile remote-mcp up -d --force-recreate knownfaces remote-mcp
+```
+
 ## Upload contract
 
 Call `submit_photo(imageBase64, eventId, capturedAt, cameraId?, recognize?)` over the existing OAuth-authenticated HTTPS MCP endpoint. Transfer the exact bytes programmatically as standard base64. Use a stable event key, the timezone-qualified capture time and optional source camera ID. Namespace event keys when one agent handles multiple producers. Preserve all three metadata values and the bytes for retries. A conflicting image or timestamp fails. Supply one JPEG or PNG, up to 4 MiB and 12 megapixels. URLs, attachment identifiers and data URI prefixes are invalid image inputs. Only consented references participate in matching. Intake alone returns a receipt. Intake plus recognition returns the observations and model results. No credential or image data is embedded in review links.

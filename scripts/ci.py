@@ -1,5 +1,6 @@
 """Run credential-free checks from the repository root with the CI Python environment."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -15,6 +16,23 @@ from scripts.package_gateway import package
 
 def check(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
+
+
+def check_standalone_review_policy():
+    command = [
+        "docker", "compose", "-f", "compose.yaml", "-f", "deploy/remote.compose.yaml",
+        "--profile", "remote-mcp", "config", "--format", "json",
+    ]
+    source = Path("deploy/policy.example.json").resolve()
+    config = json.loads(subprocess.check_output(
+        command, env={**os.environ, "KF_REMOTE_POLICY_FILE": str(source)}
+    ))
+    for service, variable in (("knownfaces", "KF_REVIEW_POLICY"), ("remote-mcp", "KF_REMOTE_POLICY")):
+        settings = config["services"][service]
+        path = settings["environment"][variable]
+        mount, = (v for v in settings["volumes"] if v["target"] == path)
+        assert mount["type"] == "bind" and Path(mount["source"]) == source
+        assert mount["read_only"] and not mount["bind"]["create_host_path"]
 
 
 def main():
@@ -69,6 +87,7 @@ def main():
             "/check.cjs",
         )
     check("node", "--test", "gateway/gateway.test.cjs", "gateway/review-ui.test.cjs")
+    check_standalone_review_policy()
     check(
         "docker",
         "compose",

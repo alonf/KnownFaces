@@ -1,4 +1,17 @@
+x-review-policy: &review-policy
+  type: bind
+  source: ${KF_REMOTE_POLICY_FILE:-./deploy/policy.example.json}
+  target: /policy.json
+  read_only: true
+  bind:
+    create_host_path: false
+
 services:
+  knownfaces:
+    environment:
+      KF_REVIEW_POLICY: /policy.json
+    volumes:
+      - *review-policy
   remote-mcp:
     profiles: [remote-mcp]
     build: .
@@ -8,12 +21,7 @@ services:
       KF_REMOTE_POLICY: /policy.json
     volumes:
       - gallery:/data
-      - type: bind
-        source: ${KF_REMOTE_POLICY_FILE:-./deploy/policy.example.json}
-        target: /policy.json
-        read_only: true
-        bind:
-          create_host_path: false
+      - *review-policy
     ports: ["127.0.0.1:8094:8094"]
     networks: [remote-mcp]
     cap_drop: [ALL]
