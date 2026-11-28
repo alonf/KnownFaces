@@ -93,20 +93,13 @@ def build_remote(policy, store, verifier):
 
     def tool(name):
         scope = scopes[name]
-        advertised = [scope]
-        if name == "prepare_photo_alert":
-            advertised += [
-                s
-                for s in ("knownfaces.read", "knownfaces.recognize")
-                if s in policy.enabled_scopes
-            ]
         return mcp.tool(
             name=name,
             meta={
                 "securitySchemes": [
                     {
                         "type": "oauth2",
-                        "scopes": [policy.scope_uri(s) for s in advertised],
+                        "scopes": [policy.scope_uri(scope)],
                     }
                 ]
             },

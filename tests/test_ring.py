@@ -307,9 +307,12 @@ def test_back_missed_two_and_limits(flow):
 
 def test_notifications_and_withdrawal(flow):
     invoke, _, db, _ = flow
-    args = dict(cameraId="cam", eventId="face", personVisible=True)
-    invoke("submit_photo", upload("face"))
-    invoke("submit_photo", upload("miss"))
+    now = datetime.now(UTC).isoformat()
+    timing = dict(personVisible=True, photoAvailableAt=now, eventReceivedAt=now)
+    assert "error" in invoke("prepare_photo_alert", timing)
+    first = invoke("submit_photo", upload("face") | {"recognize": False})
+    missed = invoke("submit_photo", upload("miss") | {"recognize": False})
+    args = timing | {"snapshotId": first["snapshotId"]}
     outcome = invoke("prepare_photo_alert", args)
     assert (
         outcome["action"] == "send_once"
@@ -327,16 +330,26 @@ def test_notifications_and_withdrawal(flow):
         "action": "send_urgent_immediately"
     }
     assert (
-        invoke("prepare_photo_alert", args | {"eventId": "miss"})["status"]
+        invoke("prepare_photo_alert", args | {"snapshotId": missed["snapshotId"]})[
+            "status"
+        ]
         == "no_usable_face"
     )
-    assert (
-        invoke(
-            "prepare_photo_alert",
-            args | {"eventId": "wait", "eventReceivedAt": "2020-01-01T00:00:00Z"},
-        )["status"]
-        == "pending"
+    late = invoke("submit_photo", upload("wait") | {"recognize": False})
+    late_args = args | {
+        "snapshotId": late["snapshotId"],
+        "eventReceivedAt": "2020-01-01T00:00:00Z",
+    }
+    result = invoke("prepare_photo_alert", late_args)
+    assert (result["status"], result["useOriginalPhoto"], result["reviewUrl"]) == (
+        "pending",
+        True,
+        late["reviewUrl"],
     )
+    assert invoke("prepare_photo_alert", late_args) == {"action": "already_handled"}
+    assert invoke("prepare_photo_alert", {"urgent": True, "personVisible": True}) == {
+        "action": "send_urgent_immediately"
+    }
     assert (
         maintain(db.path, ring_snapshot=outcome["snapshotId"], apply=True)[
             "ring_snapshots"
@@ -353,38 +366,32 @@ def test_budget_preserves_photo_and_urgent_never_waits():
     async def scenario():
         counts = []
 
-        async def submit():
-            counts.append("submit")
-            return {
-                "snapshotId": "test",
-                "reviewUrl": "https://owner.invalid/?snapshot=test",
-            }
+        saved = {
+            "snapshotId": "test",
+            "reviewUrl": "https://owner.invalid/?snapshot=test",
+            "appUrl": "https://owner.invalid",
+            "cameraId": "",
+            "eventId": "test",
+            "networkRequirement": "vpn",
+        }
 
-        async def slow(sid):
+        async def slow():
+            counts.append("recognition")
             await asyncio.sleep(2)
-
-        async def picture(sid):
-            return b"synthetic preview"
 
         async def claim(decision):
             counts.append("claim")
-            return True
+            return "key"
 
-        args = dict(
-            submit=submit,
-            analyze=slow,
-            preview=picture,
-            claim=claim,
-            wait=0.03,
-            deadline=0.3,
-            visible=True,
-            photo_age=None,
+        result = await asyncio.wait_for(
+            prepare(saved=saved, analyze=slow, claim=claim, budget=0.02, visible=True),
+            0.6,
         )
-        urgent, _ = await prepare(urgent=True, **args)
-        assert urgent["action"] == "send_urgent_immediately" and not counts
-        result, img = await asyncio.wait_for(prepare(urgent=False, **args), 0.6)
-        assert result["status"] == "pending" and result["snapshotId"] == "test"
-        assert img == b"synthetic preview" and counts == ["submit", "claim"]
+        assert result["status"] == "pending" and result["useOriginalPhoto"]
+        assert result["reviewUrl"] == saved["reviewUrl"] and counts == [
+            "recognition",
+            "claim",
+        ]
 
     asyncio.run(scenario())
 

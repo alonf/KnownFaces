@@ -2,7 +2,6 @@
 
 import base64
 import asyncio
-import json
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -16,7 +15,7 @@ from .photo_alert import prepare
 from .photo_store import PhotoStore, MAX_BASE64
 
 AGENT_INSTRUCTIONS = """Retrieve the exact original using your source connector. Submit its bytes with a stable event ID and capture time. Never reconstruct an image or pass a media link.
-After submitting the photo, for ordinary alerts call prepare_photo_alert with the event receipt time and photo availability time if known.
+For ordinary alerts first call submit_photo with recognize=false. Keep the original image and returned receipt. Then call prepare_photo_alert with its snapshotId, the original event receipt time and photo availability time. On timeout use the saved reviewUrl and original image for the single notification.
 You own delivery. On send_once send one message with the available photo and reviewUrl using deliveryKey, then
 acknowledge via photo_alert_delivery. On already_handled do not push. After a failed send, recover the saved decision
 with photo_alert_delivery. Retry an uncertain send only with an idempotent notification provider using the same key.
@@ -62,7 +61,7 @@ def register(tool, base, policy):
         cameraId: str = "",
         recognize: bool = True,
     ) -> dict[str, Any]:
-        """Upload one JPEG or PNG as standard base64, up to 4 MiB decoded. Use the same caller-selected event ID, capture timestamp, optional source camera and original bytes for every retry. Requires intake. Comparison additionally requires recognize."""
+        """For an ordinary notification set recognize=false first and retain the original and receipt. Upload one JPEG or PNG as standard base64, up to 4 MiB decoded. Use the same caller-selected event ID, capture timestamp, optional source camera and original bytes for every retry. Requires intake. Comparison additionally requires recognize."""
         owner = actor(ctx)
         if not 0 < len(imageBase64) <= MAX_BASE64:
             raise ValueError("Image exceeds upload limit")
@@ -106,25 +105,24 @@ def register(tool, base, policy):
     @tool("prepare_photo_alert")
     async def alert(
         ctx: Context,
-        eventId: str,
         personVisible: bool,
-        cameraId: str = "",
+        snapshotId: UUID | None = None,
         urgent: bool = False,
         photoAvailableAt: str | None = None,
         eventReceivedAt: str | None = None,
-    ) -> types.CallToolResult:
-        """For an ordinary event call once immediately, then send the returned message/photo/review link only for send_once. Never call or wait on this tool before dispatching an urgent alert. Do not push a late result."""
-        if len(cameraId) > 200 or not eventId.strip() or len(eventId) > 256:
-            raise ValueError("Event or camera unavailable")
-        owner = actor(ctx)
-        grants = ctx.request_context.request.state.principal.scopes
-        if not urgent and await asyncio.to_thread(
-            store.alerted, owner, cameraId, eventId
-        ):
-            return types.CallToolResult(
-                content=[types.TextContent(type="text", text="Already handled")],
-                structured_content={"action": "already_handled"},
+    ) -> dict[str, Any]:
+        """Dispatch urgent alerts immediately outside this tool. For ordinary events call only after submit_photo(recognize=false) succeeds. Pass the receipt's snapshotId and original timestamps. On send_once attach the retained source image and reviewUrl even on timeout."""
+        if urgent:
+            return {"action": "send_urgent_immediately"}
+        if not snapshotId or not photoAvailableAt or not eventReceivedAt:
+            raise ValueError(
+                "First submit the photo with recognize=false, then supply its snapshotId and both alert timestamps"
             )
+        owner = actor(ctx)
+        saved = await asyncio.to_thread(store.read, owner, snapshotId)
+        camera, event = saved["cameraId"], saved["eventId"]
+        if await asyncio.to_thread(store.alerted, owner, camera, event):
+            return {"action": "already_handled"}
 
         def age(value):
             then = datetime.fromisoformat(value)
@@ -132,49 +130,29 @@ def register(tool, base, policy):
                 raise ValueError("Supply a timezone")
             return max(0, (datetime.now(UTC) - then).total_seconds())
 
-        async def compare(sid):
-            if not policy.recognize_enabled or "knownfaces.recognize" not in grants:
+        async def compare():
+            if (
+                not policy.recognize_enabled
+                or "knownfaces.recognize"
+                not in ctx.request_context.request.state.principal.scopes
+            ):
                 return {"status": "failed"}
-            return await asyncio.to_thread(store.analyze, owner, sid)
+            if saved["status"] != "pending":
+                return saved
+            return await asyncio.to_thread(store.analyze, owner, str(snapshotId))
 
-        async def picture(sid):
-            if "knownfaces.read" in grants:
-                return await asyncio.to_thread(store.read, owner, sid, True)
-
-        async def lookup():
-            return await asyncio.to_thread(
-                store.previous, owner, cameraId, eventId
-            ) or {"status": "pending"}
-
-        result, image = await prepare(
-            urgent=urgent,
-            submit=lookup,
+        return await prepare(
+            saved=saved,
             analyze=compare,
-            preview=picture,
             claim=lambda decision: asyncio.to_thread(
-                store.claim_alert, owner, cameraId, eventId, decision
+                store.claim_alert, owner, camera, event, decision
             ),
-            wait=settings.recognition_wait_seconds,
-            deadline=max(
-                0,
-                settings.alert_deadline_seconds
-                - (age(eventReceivedAt) if eventReceivedAt else 0),
+            budget=min(
+                settings.recognition_wait_seconds - age(photoAvailableAt),
+                settings.alert_deadline_seconds - age(eventReceivedAt),
             ),
             visible=personVisible,
-            photo_age=age(photoAvailableAt) if photoAvailableAt else None,
         )
-        content = [
-            types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))
-        ]
-        if image:
-            content.append(
-                types.ImageContent(
-                    type="image",
-                    mime_type="image/jpeg",
-                    data=base64.b64encode(image).decode(),
-                )
-            )
-        return types.CallToolResult(structured_content=result, content=content)
 
     @tool("photo_alert_delivery")
     def delivery(

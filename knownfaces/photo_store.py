@@ -296,26 +296,6 @@ class PhotoStore(Store):
             (json.dumps([str(v) for v in self.policy.subjects.values()]),),
         )
 
-    def previous(self, actor, camera, event):
-        if (
-            actor != owner_id(self.policy)
-            or len(camera) > 200
-            or not event.strip()
-            or len(event) > 256
-        ):
-            raise ValueError("Event or camera unavailable")
-        with self.connection() as db:
-            check_event(db, actor, camera, event)
-            row = db.execute(
-                "SELECT id FROM ring_photos WHERE location=? AND camera=? AND event=?",
-                (actor, camera, event),
-            ).fetchone()
-            if row:
-                return view(
-                    authorize_row(db, self.policy, actor, row[0]),
-                    self.policy.photo_review,
-                )
-
     def save(self, actor, camera, event, data, captured):
         review = self.policy.photo_review
         location = actor

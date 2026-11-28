@@ -40,3 +40,7 @@ The service SHALL accept image bytes with an intake grant independently of the s
 #### Scenario: Replay conflict
 - **WHEN** a caller reuses an event key and source camera with different original bytes or a different capture time
 - **THEN** the service rejects the conflicting submission and retains the first snapshot
+
+#### Scenario: Recognition budget expires after intake
+- **WHEN** the caller has saved the photo and the recognition budget expires
+- **THEN** the caller sends the retained original image and exact saved review link once, even when recognition never started

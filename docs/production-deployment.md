@@ -76,7 +76,7 @@ The API and client can be created before a connector exists. Omit the optional r
 python -m scripts.configure_entra --config $cfg --private-dir "$private\connector" --apply
 ```
 
-The script configures a v2 API, registers the three delegated scopes, grants read to one user, and writes `policy.json` and `connector.json` locally. Use a private user-only directory. The client secret is used only in ChatGPT. For a new gallery, start with empty subjects, enroll the synthetic visitor locally, then add its alias through the reviewed policy installation below. Keep the private policy and connector credential on the home side.
+The script configures a v2 API, registers the delegated tool scopes, grants read to one user, and writes `policy.json` and `connector.json` locally. Use a private user-only directory. The client secret is used only in ChatGPT. For a new gallery, start with empty subjects, enroll the synthetic visitor locally, then add its alias through the reviewed policy installation below. Keep the private policy and connector credential on the home side.
 
 ## Run one host script
 
@@ -96,7 +96,7 @@ Install builds both images before replacing containers, mounts the named `knownf
 & $hostScript @guest -Action Policy -Release $sha -PolicyPath "$private\connector\policy.json" -Apply
 ```
 
-The policy action accepts only camera and subject mapping changes and reloads the dedicated MCP container.
+The policy action can update visit mappings and the optional private photo-review settings, then reloads the dedicated MCP container. The agent authorizes each source through its own connector. [Photo upload, permissions and alert delivery](photo-review.md)
 
 ```powershell
 $settings = Get-Content $cfg -Raw | ConvertFrom-Json
