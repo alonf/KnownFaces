@@ -5,7 +5,7 @@ import json
 from datetime import UTC, datetime, timedelta
 
 from .store import Store, label, one, timestamp
-from .ring_store import owner_id
+from .photo_store import owner_id
 
 REMOTE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS remote_audit(
@@ -39,18 +39,18 @@ class RemoteStore(Store):
         with self.connection(write=True) as db:
             self.audit_in(db, actor, tool, outcome)
 
-    def admit_ring(self, actor):
+    def admit_photo(self, actor):
         cutoff = (datetime.now(UTC) - timedelta(minutes=1)).isoformat(
             timespec="microseconds"
         )
         with self.connection(write=True) as db:
             count = db.execute(
-                "SELECT count(*) FROM remote_audit WHERE actor=? AND tool='ring_request' AND at>?",
+                "SELECT count(*) FROM remote_audit WHERE actor=? AND tool IN ('photo_request','ring_request') AND at>?",
                 (actor, cutoff),
             ).fetchone()[0]
             if count >= 30:
                 return False
-            self.audit_in(db, actor, "ring_request", "accepted")
+            self.audit_in(db, actor, "photo_request", "accepted")
             return True
 
     @staticmethod
@@ -100,7 +100,7 @@ class RemoteStore(Store):
 
     def history(self, subject, start, end, limit):
         person = self.policy.subjects.get(subject)
-        if not person and self.policy.ring:
+        if not person and self.policy.photo_review:
             with self.connection() as db:
                 if db.execute(
                     "SELECT 1 FROM ring_refs WHERE person=? AND owner=?",
@@ -125,15 +125,13 @@ class RemoteStore(Store):
                     (str(person), lo, hi, json.dumps(cameras)),
                 )
             )
-            if self.policy.ring:
+            if self.policy.photo_review:
                 rows.extend(
                     db.execute(
                         """SELECT p.camera,p.captured FROM ring_sightings s JOIN ring_photos p ON p.id=s.snapshot
-                    JOIN json_each(?) approved ON p.camera=approved.key AND p.location=approved.value
-                    WHERE s.person=? AND p.owner=? AND p.expires>? AND p.captured>=? AND p.captured<?
+                    WHERE s.person=? AND p.owner=? AND p.location=p.owner AND p.expires>? AND p.captured>=? AND p.captured<?
                     AND p.camera IN (SELECT key FROM json_each(?)) ORDER BY p.captured,p.id LIMIT 1001""",
                         (
-                            json.dumps(self.policy.ring.cameras),
                             str(person),
                             owner_id(self.policy),
                             timestamp(),

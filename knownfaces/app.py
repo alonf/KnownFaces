@@ -19,7 +19,7 @@ from .protocol import create_mcp, preview
 from .store import Conflict, Missing, Store, one
 from .vision import MAX_BYTES, Vision
 from .remote_policy import RemotePolicy
-from .ring_store import authorize_row, marked, owner_id, view, retention_loop
+from .photo_store import authorize_row, marked, owner_id, view, retention_loop
 
 
 class Name(BaseModel):
@@ -96,7 +96,7 @@ def create_app(directory=None, vision=None):
                         action = "ingest"
                     if path.startswith("/v1/deliveries"):
                         action = "admin"
-                    if path.startswith("/v1/ring-review/"):
+                    if path.startswith("/v1/photo-review/"):
                         action = "admin"
                     try:
                         access.allow(role, action)
@@ -134,13 +134,12 @@ def create_app(directory=None, vision=None):
         return {"status": "ready", "backend": "OpenCV CPU"}
 
     def review_snapshot(sid, preview=False):
-        # Single local administrator. Check the actual snapshot owner, expiry and
-        # current camera mapping for both the metadata and image requests.
+        # Check the current review policy, snapshot owner and expiry on every read.
         path = os.getenv("KF_REVIEW_POLICY")
         if not path or not Path(path).is_file():
             raise Missing("Review unavailable")
         policy = RemotePolicy.load(path)
-        if policy.ring is None:
+        if policy.photo_review is None:
             raise Missing("Review unavailable")
         with store.connection() as db:
             if not db.execute(
@@ -151,15 +150,15 @@ def create_app(directory=None, vision=None):
             return (
                 Response(marked(row), media_type="image/jpeg")
                 if preview
-                else view(row, policy.ring)
+                else view(row, policy.photo_review)
             )
 
-    @app.get("/v1/ring-review/{sid}")
-    def ring_review(sid: str):
+    @app.get("/v1/photo-review/{sid}")
+    def photo_review(sid: str):
         return review_snapshot(sid)
 
-    @app.get("/v1/ring-review/{sid}/preview")
-    def ring_preview(sid: str):
+    @app.get("/v1/photo-review/{sid}/preview")
+    def photo_preview(sid: str):
         return review_snapshot(sid, preview=True)
 
     @app.post("/login")

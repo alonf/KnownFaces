@@ -8,7 +8,6 @@ action=${1:?} release=${2:?} stage=${3:?}
 base=/opt/knownfaces-home
 config=/etc/knownfaces
 install -d -m 700 "$base/releases" "$config"
-install -d -o 10001 -g 10001 -m 0700 "$config/receiver"
 install -d -o root -g 10001 -m 0750 "$config/review"
 sync_review_policy() {
   [[ "$config/policy.json" -ef "$config/review/policy.json" ]] && return 0
@@ -30,8 +29,8 @@ from knownfaces.remote_policy import RemotePolicy
 old=RemotePolicy.load("/policy.json")
 new=RemotePolicy.model_validate_json(sys.stdin.buffer.read())
 assert not (new.manage_enabled or new.snapshots)
-assert not new.recognize_enabled or new.ring is not None
-mutable={"cameras","subjects","ring","recognize_enabled"}
+assert not new.recognize_enabled or new.photo_review is not None
+mutable={"cameras","subjects","photo_review","recognize_enabled"}
 assert old.model_dump(exclude=mutable)==new.model_dump(exclude=mutable)
 ' < "$stage/policy.json"
   cp -p "$config/policy.json" "$config/previous.json"

@@ -14,7 +14,7 @@ deploy/remote.compose.yaml
 docs/azure-operations.md
 docs/production-deployment.md
 docs/remote-mcp.md
-docs/ring-snapshot-review.md
+docs/photo-review.md
 gateway/check-package.cjs
 gateway/gateway.cjs
 gateway/gateway.test.cjs
@@ -47,10 +47,9 @@ knownfaces/remote_oauth.py
 knownfaces/remote_policy.py
 knownfaces/remote_store.py
 knownfaces/retention.py
-knownfaces/ring_alert.py
-knownfaces/ring_media.py
-knownfaces/ring_store.py
-knownfaces/ring_tools.py
+knownfaces/photo_alert.py
+knownfaces/photo_store.py
+knownfaces/photo_tools.py
 knownfaces/static/app.js
 knownfaces/static/index.html
 knownfaces/static/style.css
@@ -72,7 +71,7 @@ openspec/changes/remote-agent-mcp/tasks.md
 openspec/changes/ring-snapshot-review/.openspec.yaml
 openspec/changes/ring-snapshot-review/design.md
 openspec/changes/ring-snapshot-review/proposal.md
-openspec/changes/ring-snapshot-review/specs/ring-review/spec.md
+openspec/changes/ring-snapshot-review/specs/photo-review/spec.md
 openspec/changes/ring-snapshot-review/tasks.md
 openspec/config.yaml
 openspec/specs/.gitkeep

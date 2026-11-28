@@ -1,0 +1,43 @@
+# Private photo submission
+
+The AI agent obtains the original using its source connector and uploads it through the KnownFaces connector. For a Ring event the agent must use its Ring camera permissions and match the still to the requested event. Camera and event metadata in KnownFaces are caller assertions. KnownFaces never contacts a camera or media URL. Continuous capture is off.
+
+## Setup
+
+Serve the signed-in home UI at an owner-configured private HTTPS address reachable from the operator's browser. The gateway continues to route only MCP and protected-resource discovery. Keep the local UI on port 8093 behind the home HTTPS endpoint. Add this object to the private home policy and set the existing top-level `recognize_enabled` if the pilot should return model results.
+
+```json
+"photo_review": {
+  "app_origin": "https://review.example.invalid",
+  "network": "home_or_vpn",
+  "permissions": ["intake"],
+  "retention_days": 7,
+  "max_snapshots": 256
+}
+```
+
+Apply it via the home installer's Policy action. Use the existing tenant configuration and private connector directory with `python -m scripts.configure_entra --config <operator.json> --private-dir <private-directory> --workflow-scopes intake recognize --apply`. Refresh the ChatGPT tool list and reauthorize for read, intake and recognition. Leave labeling, enrollment and management disabled for the first test. Removing a permission from the home policy revokes tool access even for an existing token. Removing the optional review object disables the workflow. The existing visit camera roles apply only to historical visit interpretation.
+
+## Upload contract
+
+Call `submit_photo(imageBase64, eventId, capturedAt, cameraId?, recognize?)` over the existing OAuth-authenticated HTTPS MCP endpoint. Transfer the exact bytes programmatically as standard base64. Use a stable event key, the timezone-qualified capture time and optional source camera ID. Namespace event keys when one agent handles multiple producers. Preserve all three metadata values and the bytes for retries. A conflicting image or timestamp fails. Supply one JPEG or PNG, up to 4 MiB and 12 megapixels. URLs, attachment identifiers and data URI prefixes are invalid image inputs. Only consented references participate in matching. Intake alone returns a receipt. Intake plus recognition returns the observations and model results. No credential or image data is embedded in review links.
+
+Use `knownfaces_app` for the private app address, `review_photo` for results and `preview_photo` for numbered observations. Only the signed-in home administrator for the snapshot owner can load its marked image in the UI. Label a selected observation or an explicit box in orientation-corrected original pixels using `label_person`. Confirm ambiguous targets first. Label corrections and removals require the label grant. Enrollment via `enroll_face` separately requires a selected usable face, owner approval, subject opt-in and the enrollment grant. Reanalysis with `analyze_photo` preserves the snapshot and observation IDs. A label on a back-facing person creates no biometric reference.
+
+The agent sends urgent alerts immediately. For ordinary events submit the image first and use `prepare_photo_alert` and `photo_alert_delivery` with the same source identifiers and idempotent delivery key. Keep an independent overall deadline in the caller. The default recognition budget is 10 seconds and the overall budget is 20 seconds. Never send a second push solely for a late result.
+
+Photos and derived observations expire on the home host. The local maintenance loop also runs when remote review is disabled. For immediate deletion use `python -m knownfaces.manage delete-ring-snapshot <snapshot-id> --apply` (historical CLI name). Consented references have independent withdrawal via `python -m knownfaces.manage forget <person-id> --apply`. Keep equivalent retention on backups.
+
+## Actual ChatGPT acceptance
+
+1. In the private connector, submit the synthetic 32 by 32 blue PNG below with a fresh event ID and the current UTC time. Keep the exact arguments for the retry. Save the snapshot ID and image revision. Open the returned review URL on the indicated network, sign in, and verify the blue image at that snapshot. The image has no people.
+2. With only read, intake and recognition, attempt `label_person` with that snapshot ID and image revision, box `[1,1,8,8]`, revision zero, ownerApproved true and label `Synthetic test`. Verify a scope denial and zero manual observations. Repeat the original upload and compare IDs and counts.
+3. After separate approval, ask the agent to retrieve exactly one consented Ring event photo via its own Ring connection. The caller needs access to the original bytes or a private attachment that it can read and encode. A rendered preview or a receiver-bound item URL alone cannot be submitted. Compare a locally computed source digest with the stored original if available. Repeat and check snapshot and observation IDs. Never reconstruct the pixels or ask for a public media link.
+
+The Ring bridge implementation can include an inline JPEG up to 1 MiB when the requesting Ring client selects its own service identity. That identity and any camera check belong entirely to the agent's Ring connection. Its protected item URL alone is insufficient. The transfer requires the actual agent runtime to preserve the returned image bytes across the two tool calls. Seeing an image in chat does not establish byte-preserving transfer.
+
+Synthetic PNG (base64):
+
+```text
+iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAMklEQVR4nO3NMQEAIBCAQLR/5zcCLr9xAeDAsOmu1mnwoYFqoBqoBqqBaqAaqAaqAeYBocYBP5Hq2DUAAAAASUVORK5CYII=
+```

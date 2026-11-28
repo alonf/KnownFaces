@@ -21,7 +21,7 @@ def main():
         "--workflow-scopes",
         nargs="*",
         choices=["intake", "recognize", "label", "enroll"],
-        help="Explicitly reconcile this user's Ring grants. An empty list restores read-only.",
+        help="Explicitly reconcile this user's photo workflow grants. An empty list restores read-only.",
     )
     args = cli.parse_args()
     c = config(args.config)

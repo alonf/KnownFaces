@@ -12,10 +12,9 @@
 !knownfaces/remote_policy.py
 !knownfaces/remote_store.py
 !knownfaces/remote.py
-!knownfaces/ring_alert.py
-!knownfaces/ring_media.py
-!knownfaces/ring_store.py
-!knownfaces/ring_tools.py
+!knownfaces/photo_alert.py
+!knownfaces/photo_store.py
+!knownfaces/photo_tools.py
 !knownfaces/retention.py
 !knownfaces/store.py
 !knownfaces/vision.py

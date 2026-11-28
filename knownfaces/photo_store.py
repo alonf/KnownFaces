@@ -11,10 +11,13 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
-from .ring_media import MAX_PHOTO
 from .store import Conflict, Missing, Store, label, one, timestamp, uid
 from .vision import Face
 
+MAX_PHOTO = 4 * 1024 * 1024
+MAX_BASE64 = 4 * ((MAX_PHOTO + 2) // 3)
+
+# Keep the original SQLite table names for compatibility with installed galleries.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ring_photos (
  id TEXT PRIMARY KEY, owner TEXT NOT NULL, location TEXT NOT NULL, camera TEXT NOT NULL, event TEXT NOT NULL,
@@ -68,8 +71,12 @@ def raster(data):
     if not 0 < len(data) <= MAX_PHOTO:
         raise ValueError("Photo exceeds intake limit")
     with Image.open(BytesIO(data)) as im:
-        if im.format != "JPEG" or im.width * im.height > 12_000_000:
-            raise ValueError("Expected a JPEG of at most 12 megapixels")
+        if (
+            im.format not in {"JPEG", "PNG"}
+            or getattr(im, "n_frames", 1) != 1
+            or im.width * im.height > 12_000_000
+        ):
+            raise ValueError("Expected a single JPEG or PNG of at most 12 megapixels")
         return ImageOps.exif_transpose(im).convert("RGB")
 
 
@@ -115,8 +122,8 @@ def authorize_row(db, policy, actor, sid):
         (str(sid), actor, timestamp()),
     )
     if (
-        not policy.ring
-        or policy.ring.cameras.get(photo["camera"]) != photo["location"]
+        not policy.photo_review
+        or photo["location"] != actor
         or actor != owner_id(policy)
     ):
         raise Missing("Snapshot unavailable")
@@ -127,7 +134,7 @@ def revision_of(photo):
     return hashlib.sha256((photo["id"] + ":" + photo["digest"]).encode()).hexdigest()
 
 
-def view(photo, ring):
+def view(photo, review):
     return dict(
         snapshotId=photo["id"],
         imageRevision=revision_of(photo),
@@ -139,9 +146,9 @@ def view(photo, ring):
         status=photo["status"],
         people=json.loads(photo["observations"]),
         faces=json.loads(photo["face_results"]),
-        appUrl=ring.app_origin,
-        reviewUrl=ring.app_origin + "/?snapshot=" + photo["id"],
-        networkRequirement=ring.network,
+        appUrl=review.app_origin,
+        reviewUrl=review.app_origin + "/?snapshot=" + photo["id"],
+        networkRequirement=review.network,
     )
 
 
@@ -212,10 +219,17 @@ async def retention_loop(store):
         await asyncio.sleep(60)
 
 
-class RingStore(Store):
+class PhotoStore(Store):
+    # Reuse the legacy location column as a per-principal upload namespace.
+    # No caller-supplied source identifier authorizes access to a photo.
     def claim_alert(self, actor, camera, event, decision):
-        location = self.policy.ring.cameras.get(camera)
-        if actor != owner_id(self.policy) or not location or not 0 < len(event) <= 256:
+        location = actor
+        if (
+            actor != owner_id(self.policy)
+            or len(camera) > 200
+            or not event.strip()
+            or len(event) > 256
+        ):
             raise ValueError("Event unavailable")
         with self.connection(write=True) as db:
             if decision.get("snapshotId"):
@@ -243,7 +257,7 @@ class RingStore(Store):
             row = one(
                 db,
                 "SELECT * FROM ring_alerts WHERE owner=? AND location=? AND camera=? AND event=?",
-                (actor, self.policy.ring.cameras.get(camera), camera, event),
+                (actor, actor, camera, event),
             )
             if ack:
                 db.execute(
@@ -261,7 +275,7 @@ class RingStore(Store):
             return (
                 db.execute(
                     "SELECT 1 FROM ring_alerts WHERE owner=? AND location=? AND camera=? AND event=?",
-                    (actor, self.policy.ring.cameras[camera], camera, event),
+                    (actor, actor, camera, event),
                 ).fetchone()
                 is not None
             )
@@ -283,29 +297,39 @@ class RingStore(Store):
         )
 
     def previous(self, actor, camera, event):
-        loc = self.policy.ring.cameras.get(camera)
-        if not loc or not 0 < len(event) <= 256:
+        if (
+            actor != owner_id(self.policy)
+            or len(camera) > 200
+            or not event.strip()
+            or len(event) > 256
+        ):
             raise ValueError("Event or camera unavailable")
         with self.connection() as db:
-            check_event(db, loc, camera, event)
+            check_event(db, actor, camera, event)
             row = db.execute(
                 "SELECT id FROM ring_photos WHERE location=? AND camera=? AND event=?",
-                (loc, camera, event),
+                (actor, camera, event),
             ).fetchone()
             if row:
                 return view(
-                    authorize_row(db, self.policy, actor, row[0]), self.policy.ring
+                    authorize_row(db, self.policy, actor, row[0]),
+                    self.policy.photo_review,
                 )
 
     def save(self, actor, camera, event, data, captured):
-        ring = self.policy.ring
-        location = ring.cameras.get(camera)
-        if actor != owner_id(self.policy) or not location or not 0 < len(event) <= 256:
-            raise ValueError("Unauthorized camera or event")
+        review = self.policy.photo_review
+        location = actor
+        if (
+            actor != owner_id(self.policy)
+            or len(camera) > 200
+            or not event.strip()
+            or len(event) > 256
+        ):
+            raise ValueError("Invalid photo submission")
         image = raster(data)
         captured = timestamp(captured)
         instant = datetime.fromisoformat(captured)
-        expires = instant + timedelta(days=ring.retention_days)
+        expires = instant + timedelta(days=review.retention_days)
         now = datetime.now(UTC)
         if expires <= now or instant > now + timedelta(seconds=60):
             raise ValueError("Capture time outside retention window")
@@ -323,7 +347,7 @@ class RingStore(Store):
             else:
                 if (
                     db.execute("SELECT count(*) FROM ring_photos").fetchone()[0]
-                    >= ring.max_snapshots
+                    >= review.max_snapshots
                 ):
                     raise ValueError("Snapshot quota reached")
                 sid = uid()
@@ -346,7 +370,7 @@ class RingStore(Store):
                         key,
                     ),
                 )
-            return view(authorize_row(db, self.policy, actor, sid), ring)
+            return view(authorize_row(db, self.policy, actor, sid), review)
 
     def read(self, actor, sid, preview=False, candidates=(), image_revision=None):
         with self.connection() as db:
@@ -357,7 +381,11 @@ class RingStore(Store):
                 raise ValueError(
                     "Supply the current image revision and at most eight candidate boxes"
                 )
-            return marked(row, candidates) if preview else view(row, self.policy.ring)
+            return (
+                marked(row, candidates)
+                if preview
+                else view(row, self.policy.photo_review)
+            )
 
     def analyze(self, actor, sid):
         # Serialize inference and gallery cache usage. Recheck authorization and expiry
@@ -484,7 +512,8 @@ class RingStore(Store):
                     (status, json.dumps(people), json.dumps(results), sid),
                 )
                 return view(
-                    authorize_row(write, self.policy, actor, sid), self.policy.ring
+                    authorize_row(write, self.policy, actor, sid),
+                    self.policy.photo_review,
                 )
 
     @staticmethod
@@ -579,4 +608,6 @@ class RingStore(Store):
                     int(enroll and consent),
                 ),
             )
-            return view(authorize_row(db, self.policy, actor, sid), self.policy.ring)
+            return view(
+                authorize_row(db, self.policy, actor, sid), self.policy.photo_review
+            )

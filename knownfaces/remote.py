@@ -19,7 +19,7 @@ from .remote_oauth import EntraVerifier
 from .remote_policy import RemotePolicy
 from .remote_store import RemoteStore
 from .vision import Vision
-from . import ring_tools
+from . import photo_tools
 
 SCOPES = {
     "visit_history": "knownfaces.read",
@@ -32,8 +32,8 @@ METADATA = "/.well-known/oauth-protected-resource"
 
 def build_remote(policy, store, verifier):
     scopes = dict(SCOPES)
-    if policy.ring:
-        scopes.update(ring_tools.SCOPES)
+    if policy.photo_review:
+        scopes.update(photo_tools.SCOPES)
 
     def challenge(scope, error=None):
         value = f'Bearer resource_metadata="{policy.discovery_url}", scope="{policy.scope_uri(scope)}"'
@@ -62,8 +62,8 @@ def build_remote(policy, store, verifier):
                 content=[types.TextContent(type="text", text="Permission denied")],
                 _meta=meta,
             )
-        if name in ring_tools.SCOPES and not await run_in_threadpool(
-            store.admit_ring, principal.actor
+        if name in photo_tools.SCOPES and not await run_in_threadpool(
+            store.admit_photo, principal.actor
         ):
             return types.CallToolResult(
                 is_error=True,
@@ -86,7 +86,7 @@ def build_remote(policy, store, verifier):
     mcp = MCPServer(
         "KnownFaces MCP",
         version="1",
-        instructions=ring_tools.AGENT_INSTRUCTIONS if policy.ring else None,
+        instructions=photo_tools.AGENT_INSTRUCTIONS if policy.photo_review else None,
         middleware=[authorize],
         subscriptions=False,
     )
@@ -94,7 +94,7 @@ def build_remote(policy, store, verifier):
     def tool(name):
         scope = scopes[name]
         advertised = [scope]
-        if name == "prepare_ring_alert":
+        if name == "prepare_photo_alert":
             advertised += [
                 s
                 for s in ("knownfaces.read", "knownfaces.recognize")
@@ -156,13 +156,17 @@ def build_remote(policy, store, verifier):
             reference,
         )
 
-    if policy.ring:
-        ring_tools.register(tool, store, policy)
+    if policy.photo_review:
+        photo_tools.register(tool, store, policy)
     host = urlsplit(policy.resource).netloc
     transport = mcp.streamable_http_app(
         json_response=True,
         stateless_http=True,
-        max_request_body_size=32768,
+        max_request_body_size=(
+            photo_tools.MAX_BASE64 + 32768
+            if policy.photo_review and "intake" in policy.photo_review.permissions
+            else 32768
+        ),
         transport_security=TransportSecuritySettings(
             allowed_hosts=[host], allowed_origins=[f"https://{host}"]
         ),

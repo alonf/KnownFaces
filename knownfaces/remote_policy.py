@@ -13,12 +13,8 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-class RingPolicy(StrictModel):
+class PhotoPolicy(StrictModel):
     app_origin: str
-    bridge_origin: str
-    receiver_id: str = Field(min_length=1, max_length=400)
-    # Camera -> location. These are source identifiers from the Ring bridge.
-    cameras: dict[str, str] = Field(min_length=1, max_length=128)
     network: Literal["home_or_vpn", "vpn"] = "home_or_vpn"
     permissions: frozenset[Literal["intake", "label", "enroll"]] = frozenset()
     retention_days: int = Field(default=7, ge=1, le=7)
@@ -28,14 +24,14 @@ class RingPolicy(StrictModel):
 
     @model_validator(mode="after")
     def origins(self):
-        for origin in (self.app_origin, self.bridge_origin):
-            u = urlsplit(origin)
-            if (
-                not re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]+)?", origin)
-                or not u.hostname
-                or u.port == 0
-            ):
-                raise ValueError("Supply an exact owner-approved HTTPS origin")
+        origin = self.app_origin
+        u = urlsplit(origin)
+        if (
+            not re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]+)?", origin)
+            or not u.hostname
+            or u.port == 0
+        ):
+            raise ValueError("Supply an exact owner-approved HTTPS review origin")
         return self
 
 
@@ -55,7 +51,7 @@ class SnapshotApproval(StrictModel):
 
 
 class RemotePolicy(StrictModel):
-    ring: RingPolicy | None = None
+    photo_review: PhotoPolicy | None = None
     resource: str
     tenant_id: UUID
     api_id: UUID
@@ -119,8 +115,8 @@ class RemotePolicy(StrictModel):
     @property
     def enabled_scopes(self):
         scopes = {"knownfaces.read"}
-        if self.ring:
-            scopes.update("knownfaces." + p for p in self.ring.permissions)
+        if self.photo_review:
+            scopes.update("knownfaces." + p for p in self.photo_review.permissions)
         if self.recognize_enabled:
             scopes.add("knownfaces.recognize")
         if self.manage_enabled:

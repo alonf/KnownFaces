@@ -1,4 +1,4 @@
-"""Optional single-event Ring workflow on the existing remote MCP transport."""
+"""Optional photo review workflow on the existing remote MCP transport."""
 
 import base64
 import asyncio
@@ -12,39 +12,38 @@ from mcp.server.mcpserver import Context
 from pydantic import StrictInt
 from starlette.concurrency import run_in_threadpool
 
-from . import ring_media
-from .ring_alert import prepare
-from .ring_store import RingStore
+from .photo_alert import prepare
+from .photo_store import PhotoStore, MAX_BASE64
 
-AGENT_INSTRUCTIONS = """For a Ring event use the exact device and event IDs from the authenticated Ring source.
-For ordinary alerts call prepare_ring_alert immediately with the event receipt time and photo availability time if known.
+AGENT_INSTRUCTIONS = """Retrieve the exact original using your source connector. Submit its bytes with a stable event ID and capture time. Never reconstruct an image or pass a media link.
+After submitting the photo, for ordinary alerts call prepare_photo_alert with the event receipt time and photo availability time if known.
 You own delivery. On send_once send one message with the available photo and reviewUrl using deliveryKey, then
-acknowledge via ring_alert_delivery. On already_handled do not push. After a failed send, recover the saved decision
-with ring_alert_delivery. Retry an uncertain send only with an idempotent notification provider using the same key.
+acknowledge via photo_alert_delivery. On already_handled do not push. After a failed send, recover the saved decision
+with photo_alert_delivery. Retry an uncertain send only with an idempotent notification provider using the same key.
 Use your durable delivery key for the source event, including on a network error or timeout. Send urgent alarms through
 your normal urgent path immediately, even if KnownFaces is offline. Never use recognition to operate a gate or an alarm.
-Report model matches as suggestions, lookup failures as unavailable, and timeouts as pending. If the Ring photo shows
+Report model matches as suggestions, lookup failures as unavailable, and timeouts as pending. If the submitted photo shows
 a person but the detector found none, say no usable face. Late results are available on request in the review app.
 Labels are owner assertions. Before a label or correction, resolve the exact snapshot and selection. If ambiguous,
-display preview_ring_photo and ask which numbered person. For a missed detection use a box in the original oriented
+display preview_photo and ask which numbered person. For a missed detection use a box in the original oriented
 pixel coordinates, scaling from the displayed image. Never infer consent to enroll from a request to label a person."""
 
 SCOPES = {
     "knownfaces_app": "knownfaces.read",
-    "submit_ring_photo": "knownfaces.intake",
-    "analyze_ring_photo": "knownfaces.recognize",
-    "review_ring_photo": "knownfaces.read",
-    "preview_ring_photo": "knownfaces.read",
-    "label_ring_person": "knownfaces.label",
-    "enroll_ring_face": "knownfaces.enroll",
-    "prepare_ring_alert": "knownfaces.intake",
-    "ring_alert_delivery": "knownfaces.intake",
+    "submit_photo": "knownfaces.intake",
+    "analyze_photo": "knownfaces.recognize",
+    "review_photo": "knownfaces.read",
+    "preview_photo": "knownfaces.read",
+    "label_person": "knownfaces.label",
+    "enroll_face": "knownfaces.enroll",
+    "prepare_photo_alert": "knownfaces.intake",
+    "photo_alert_delivery": "knownfaces.intake",
 }
 
 
 def register(tool, base, policy):
-    ring = policy.ring
-    store = RingStore(base.path, base.vision, policy)
+    settings = policy.photo_review
+    store = PhotoStore(base.path, base.vision, policy)
 
     def actor(ctx):
         return ctx.request_context.request.state.principal.actor
@@ -52,29 +51,28 @@ def register(tool, base, policy):
     @tool("knownfaces_app")
     def app_link() -> dict[str, Any]:
         """Return the owner's KnownFaces app link and required network."""
-        return {"appUrl": ring.app_origin, "networkRequirement": ring.network}
+        return {"appUrl": settings.app_origin, "networkRequirement": settings.network}
 
-    @tool("submit_ring_photo")
+    @tool("submit_photo")
     async def submit(
-        ctx: Context, cameraId: str, eventId: str, recognize: bool = True
+        ctx: Context,
+        imageBase64: str,
+        eventId: str,
+        capturedAt: str,
+        cameraId: str = "",
+        recognize: bool = True,
     ) -> dict[str, Any]:
-        """Save one authorized event on the home server. Retry pending with the SAME IDs. Intake alone returns a receipt. With recognize permission, compare visible faces."""
+        """Upload one JPEG or PNG as standard base64, up to 4 MiB decoded. Use the same caller-selected event ID, capture timestamp, optional source camera and original bytes for every retry. Requires intake. Comparison additionally requires recognize."""
         owner = actor(ctx)
-        existing = await run_in_threadpool(store.previous, owner, cameraId, eventId)
-        if existing is None:
-            try:
-                photo = await ring_media.receive(ring, cameraId, eventId)
-            except ValueError:
-                return dict(
-                    status="failed", cameraId=cameraId, eventId=eventId, **app_link()
-                )
-            if photo is None:
-                return dict(
-                    status="pending", cameraId=cameraId, eventId=eventId, **app_link()
-                )
-            existing = await run_in_threadpool(
-                store.save, owner, cameraId, eventId, *photo
-            )
+        if not 0 < len(imageBase64) <= MAX_BASE64:
+            raise ValueError("Image exceeds upload limit")
+        try:
+            data = base64.b64decode(imageBase64, validate=True)
+        except ValueError:
+            raise ValueError("Expected base64 image bytes") from None
+        existing = await run_in_threadpool(
+            store.save, owner, cameraId, eventId, data, capturedAt
+        )
         principal = ctx.request_context.request.state.principal
         if (
             recognize
@@ -100,23 +98,23 @@ def register(tool, base, policy):
         )
         return dict(status="saved", **{key: existing[key] for key in keys})
 
-    @tool("analyze_ring_photo")
+    @tool("analyze_photo")
     def analyze(ctx: Context, snapshotId: UUID) -> dict[str, Any]:
         """Compare the saved photo to current consented references. Preserves observations and manual labels."""
         return store.analyze(actor(ctx), str(snapshotId))
 
-    @tool("prepare_ring_alert")
+    @tool("prepare_photo_alert")
     async def alert(
         ctx: Context,
-        cameraId: str,
         eventId: str,
         personVisible: bool,
+        cameraId: str = "",
         urgent: bool = False,
         photoAvailableAt: str | None = None,
         eventReceivedAt: str | None = None,
     ) -> types.CallToolResult:
         """For an ordinary event call once immediately, then send the returned message/photo/review link only for send_once. Never call or wait on this tool before dispatching an urgent alert. Do not push a late result."""
-        if cameraId not in ring.cameras or not 0 < len(eventId) <= 256:
+        if len(cameraId) > 200 or not eventId.strip() or len(eventId) > 256:
             raise ValueError("Event or camera unavailable")
         owner = actor(ctx)
         grants = ctx.request_context.request.state.principal.scopes
@@ -143,18 +141,23 @@ def register(tool, base, policy):
             if "knownfaces.read" in grants:
                 return await asyncio.to_thread(store.read, owner, sid, True)
 
+        async def lookup():
+            return await asyncio.to_thread(
+                store.previous, owner, cameraId, eventId
+            ) or {"status": "pending"}
+
         result, image = await prepare(
             urgent=urgent,
-            submit=lambda: submit(ctx, cameraId, eventId, False),
+            submit=lookup,
             analyze=compare,
             preview=picture,
             claim=lambda decision: asyncio.to_thread(
                 store.claim_alert, owner, cameraId, eventId, decision
             ),
-            wait=ring.recognition_wait_seconds,
+            wait=settings.recognition_wait_seconds,
             deadline=max(
                 0,
-                ring.alert_deadline_seconds
+                settings.alert_deadline_seconds
                 - (age(eventReceivedAt) if eventReceivedAt else 0),
             ),
             visible=personVisible,
@@ -173,9 +176,9 @@ def register(tool, base, policy):
             )
         return types.CallToolResult(structured_content=result, content=content)
 
-    @tool("ring_alert_delivery")
+    @tool("photo_alert_delivery")
     def delivery(
-        ctx: Context, cameraId: str, eventId: str, delivered: bool
+        ctx: Context, eventId: str, delivered: bool, cameraId: str = ""
     ) -> dict[str, Any]:
         """Acknowledge a successful push or recover its original decision after a delivery failure. Reuse the identical delivery key. Never push a late recognition update."""
         result = store.delivery(actor(ctx), cameraId, eventId, delivered)
@@ -188,12 +191,12 @@ def register(tool, base, policy):
                 result.update(people=[], status="failed")
         return result
 
-    @tool("review_ring_photo")
+    @tool("review_photo")
     def review(ctx: Context, snapshotId: UUID) -> dict[str, Any]:
         """Read authorized saved results and stable observation IDs. Boxes use EXIF-corrected source pixels [left,top,width,height]."""
         return store.read(actor(ctx), snapshotId)
 
-    @tool("preview_ring_photo")
+    @tool("preview_photo")
     def preview(
         ctx: Context,
         snapshotId: UUID,
@@ -212,7 +215,7 @@ def register(tool, base, policy):
             type="image", mime_type="image/jpeg", data=base64.b64encode(data).decode()
         )
 
-    @tool("label_ring_person")
+    @tool("label_person")
     def change(
         ctx: Context,
         snapshotId: UUID,
@@ -235,7 +238,7 @@ def register(tool, base, policy):
             ownerApproved,
         )
 
-    @tool("enroll_ring_face")
+    @tool("enroll_face")
     def enroll(
         ctx: Context,
         snapshotId: UUID,

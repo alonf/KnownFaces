@@ -93,9 +93,10 @@ docker compose cp knownfaces:/tmp/knownfaces-backup.db ./knownfaces-backup.db
 
 To restore into a **fresh volume**, copy the backup to `/data/knownfaces.db` before starting the service and give the container user (UID 10001) read/write access. Keep the original volume until the restored service's image and identity counts have been checked. Preserve `/data/credentials.json` separately to retain existing tokens, or allow the fresh instance to generate new ones. Pending webhook deliveries can resume when the destination is configured. Inspect volume usage with `docker compose exec knownfaces du -sh /data`.
 
-## Ring event photos
+## Photos submitted by an agent
 
-The optional remote workflow saves an authorized Ring event on the home host and returns an exact review link. The owner can label a selected person in chat, including someone facing away. [Ring setup, tools and acceptance](docs/ring-snapshot-review.md)
+The agent can upload one original image through the authenticated remote MCP. KnownFaces saves it at home, returns its signed-in review link and can compare visible faces with a separate permission. The owner can label a selected person in chat, including someone facing away. For a Ring event the agent obtains the matched still using its own Ring access. [Photo submission and acceptance](docs/photo-review.md)
+
 
 ## License
 
