@@ -102,6 +102,7 @@ source-files.txt
 tests/check-remote-edge.sh
 tests/marker_vision.py
 tests/test_deployment.py
+tests/test_entra_release.py
 tests/test_release.py
 tests/test_remote.py
 tests/test_ring.py

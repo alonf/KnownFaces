@@ -191,12 +191,14 @@ def test_production_activation_requires_exact_blocked_package():
         "before": {"properties": old},
         "after": {"properties": after},
     }
-    production_activation(change, live, "production")
+    production_activation(change, digest(live), "production")
     with pytest.raises(ValueError):
-        production_activation(change, live | {"KF_PACKAGE_SHA": "other"}, "production")
+        production_activation(
+            change, digest(live | {"KF_PACKAGE_SHA": "other"}), "production"
+        )
     after["requestTracingEnabled"] = True
     with pytest.raises(ValueError):
-        production_activation(change, live, "production")
+        production_activation(change, digest(live), "production")
 
 
 @pytest.mark.parametrize(
@@ -239,3 +241,46 @@ def test_publisher_accepts_exact_preview_parameters(
     with pytest.raises(SystemExit):
         publisher.main()
     assert reached == [plan]
+
+
+def test_identity_preflight_only_calls_public_gets(monkeypatch):
+    from scripts import azure_release as release
+
+    site = (
+        "/subscriptions/fixture/resourceGroups/group/providers/Microsoft.Web/sites/site"
+    )
+    config = dict(
+        httpLoggingEnabled=False,
+        detailedErrorLoggingEnabled=False,
+        requestTracingEnabled=False,
+    )
+    calls = []
+
+    def azure(*args):
+        calls.append(args)
+        assert args[:4] == ("rest", "--method", "get", "--url")
+        endpoint = args[4].split("?")[0].removeprefix("https://management.azure.com")
+        return json.dumps(
+            {
+                "properties": {
+                    site: {"lastModifiedTimeUtc": "stamp"},
+                    site + "/config/web": config,
+                }[endpoint]
+            }
+        )
+
+    assert release.public_site_check(azure, site) == "stamp" and len(calls) == 2
+    config["httpLoggingEnabled"] = True
+    with pytest.raises(SystemExit):
+        release.public_site_check(azure, site)
+    monkeypatch.setattr(release.time, "time", lambda: 2000)
+    evidence = dict(checked=1900, binding="abc", settings_sha="b" * 64)
+    assert release.checked_settings("abc", json.dumps(evidence)) == "b" * 64
+    for changed in (
+        {"checked": 1},
+        {"checked": 2001},
+        {"binding": "other"},
+        {"settings_sha": "invalid"},
+    ):
+        with pytest.raises(SystemExit):
+            release.checked_settings("abc", json.dumps(evidence | changed))

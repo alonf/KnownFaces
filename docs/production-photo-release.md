@@ -16,12 +16,34 @@ Public GET paths are /photos, /photos/<UUID>, /photos/auth, /photos/config, the 
 
 ```powershell
 python -m scripts.configure_entra --config $cfg --private-dir $private --home-policy "$private/policy-before.json" --production-review --workflow-scopes intake recognize label
-# Add --apply only after review.
+# After review, add --apply --approved-digest <Graph-review-digest>.
 ```
 
 4. Update the home containers from the pinned SHA using the existing pinned SSH installer, then apply production-policy.json using its Policy action at the same SHA. Read, intake, recognition and label are the proposed MCP grant. Enroll and manage stay off. Use --without-read with an explicit --workflow-scopes list to withdraw read independently in Entra. read_enabled, recognize_enabled and the photo permissions on the home host are checked on calls. To revoke a snapshot without deleting it, add its UUID to photo_review.revoked_snapshots and reload with Policy. Keep the previous policy outside the installer's rotating previous.json file. Add enrollment only through separate tenant grant and home-policy changes and explicit subject opt-in per reference.
 5. Once blocked deployment and home checks pass, dispatch preview with preview_target=production and obtain a fresh independent review. Activate with activate-production and that preview's run and digest. The workflow checks the known package bytes, Relay binding, release SHA, resource group, plan and approvals again. If provider what-if hides a field needed for verification, or environment protections are unavailable, stop and leave the public route blocked pending independent review. Use the operator approval path documented in production-deployment.md when CI apply is unavailable. Preserve the authoritative plan at each phase. The activation preview is meaningful only after the reviewed blocked state exists.
 6. Reauthorize the existing private ChatGPT connector and refresh its tool descriptors. Confirm submit_photo appears. First use a synthetic JPEG or PNG, verify the exact link in the signed-in browser, a denied edit without label permission, byte conflicts, and stable retry IDs. Then conduct the approved real test below.
+
+## Release identity checks
+
+The preview and apply roles already permit the site and web configuration GETs and ARM provider what-if. Each checks the live site revision, HTTP logging, detailed errors and request tracing. An operator with access to the site's effective application settings and diagnostic exports separately checks the allowed settings, HTTP log destinations and export rules. The operator command emits only a settings hash, target binding and timestamp. Give neither release identity permission to list application settings. [Azure App Service RBAC actions](https://learn.microsoft.com/azure/role-based-access-control/permissions/web-and-mobile)
+
+At the exact clean release commit, set AZURE_SUBSCRIPTION_ID, KF_GROUP, KF_SITE and KF_LOCATION as in the release workflow. Immediately before each production or rollback preview and apply, the operator runs the following, substituting the exact target. Coordinate exclusive configuration changes during the review and apply window, including diagnostic export changes which have a separate resource lifecycle.
+
+```powershell
+$env:KF_OPERATOR_CHECK = python -m scripts.azure_release operator-check --target production-blocked
+if ($LASTEXITCODE -ne 0) { throw 'Operator preflight failed' }
+python -m scripts.azure_release preview --target production-blocked --record $blockedPreview
+```
+
+For CI, the release administrator sets repository Actions variable `KF_OPERATOR_CHECK` to the same sanitized JSON using `gh variable set KF_OPERATOR_CHECK --body $env:KF_OPERATOR_CHECK`. Hold the operator's original output for comparison by the independent reviewer. Evidence expires after 30 minutes and binds the commit, target and live site modification time. Refresh it before apply. A changed effective settings hash invalidates the reviewed plan. Remove the variable after rollout. For the first release, run `gh workflow run azure.yml --ref main -f operation=verify-identities` at the reviewed, protected commit before any apply. The two jobs log in with their respective environment's OIDC client, check the client ID and execute the production-blocked what-if. Record both successful jobs and the commit. Supply this run ID as `identity_run` for block-production and activate-production. Protected CI apply checks both job results at the same SHA. Skipped jobs, role-assignment inspection and operator sessions do not establish an identity pass. Branch restrictions can prevent obtaining these two proofs on an unmerged PR. Keep the existing environment and approval protections.
+
+## Recover a partial Entra apply
+
+Run the same production command without `--apply` first. It reads all three registrations, their principals and existing consent, validates the installed policy, and prints the intended scope additions and removals. It also checks the browser's native/web/SPA redirects, implicit flow, credentials, federated credentials, application permissions and delegated grant. The Graph digest binds the observed state and request. Use a single tenant change window. Graph updates span multiple objects and are not transactional.
+
+If a Graph write fails or times out, leave ingress blocked and the installed home policy in place. Allow directory replication, then rerun preview. Compare the remaining diff against the original change record, including client and resource binding, callback, consent type, owner and scopes. A registration or grant already created is reused. If consistent, approve the new digest and resume. A second preview after apply should show empty scope deltas. An unexpected registration, credential or consent needs investigation before any retry.
+
+For withdrawal, restore the previous home policy first. Restore the previous single-user connector grant and declared scopes using the saved pre-change set with `--workflow-scopes` and without `--production-review`. On the dedicated browser service principal, remove only the newly created single-user photo.view consent, verifying its user, resource and client object IDs against the private record. Disable the browser principal if created solely for this release. If a pre-existing registration was edited, restore its captured declarations and redirect instead. Leave the additive API scope in place without consent until all dependencies are checked. Never delete the API or connector registration or rotate the existing credential as a recovery step. Verify effective access with fresh Graph reads before reopening ingress. [Microsoft Graph delegated grants](https://learn.microsoft.com/en-us/graph/api/oauth2permissiongrant-post?view=graph-rest-1.0)
 
 ## Production acceptance record
 

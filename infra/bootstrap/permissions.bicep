@@ -8,6 +8,7 @@ var reads = [
   'Microsoft.Resources/deployments/operationStatuses/read'
   'Microsoft.Resources/deployments/validate/action'
   'Microsoft.Resources/deployments/whatIf/action'
+  // Site and config/web GETs suffice for release preflight. Effective settings and diagnostic exports are operator-only.
   'Microsoft.Web/*/read'
   'Microsoft.Relay/*/read'
   'Microsoft.Storage/storageAccounts/read'

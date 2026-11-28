@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from uuid import UUID
 
@@ -127,7 +128,7 @@ def activation_only(change, target="synthetic"):
         raise ValueError("Activation has unrelated changes")
 
 
-def production_activation(change, settings, target):
+def production_activation(change, settings_sha, target):
     """Prove the final switch against the effective settings omitted from ARM's before image."""
     before, after = (copy.deepcopy(change[key]) for key in ("before", "after"))
     old, new = before["properties"], after["properties"]
@@ -147,14 +148,14 @@ def production_activation(change, settings, target):
             raise ValueError("Unexpected diagnostic or SCM settings")
         expected = {s["name"]: s["value"] for s in new.get("appSettings", [])}
         if (
-            not settings
-            or settings.get("KF_EDGE_STATE") != "blocked"
-            or expected != settings | {"KF_EDGE_STATE": target}
+            expected.get("KF_EDGE_STATE") != target
+            or digest(expected | {"KF_EDGE_STATE": "blocked"}) != settings_sha
         ):
             raise ValueError("Effective blocked settings disagree with activation")
         if (
             "appSettings" in old
-            and {s["name"]: s["value"] for s in old["appSettings"]} != settings
+            and digest({s["name"]: s["value"] for s in old["appSettings"]})
+            != settings_sha
         ):
             raise ValueError("ARM and live settings disagree")
         for cfg in (old, new):
@@ -430,7 +431,7 @@ def inspect_plan(raw, inputs):
             else:
                 production_activation(
                     change,
-                    inputs.get("live_settings"),
+                    inputs.get("settings_sha"),
                     "synthetic" if inputs["state"] == "rollback" else "production",
                 )
         inspected, proofs = review_generated_fields(change, kind, inputs)
@@ -628,12 +629,112 @@ def verify_relay(azure, group, site, subscription):
         raise SystemExit("Unexpected gateway binding")
 
 
+def arm_properties(azure, resource):
+    url = "https://management.azure.com" + resource + "?api-version=2024-11-01"
+    return json.loads(azure("rest", "--method", "get", "--url", url, "-o", "json"))[
+        "properties"
+    ]
+
+
+def public_site_check(azure, site_id):
+    """The two GETs require only Microsoft.Web/sites/read and sites/config/read."""
+    site = arm_properties(azure, site_id)
+    web = arm_properties(azure, site_id + "/config/web")
+    if not site.get("lastModifiedTimeUtc") or any(
+        web.get(k) is not False
+        for k in (
+            "httpLoggingEnabled",
+            "requestTracingEnabled",
+            "detailedErrorLoggingEnabled",
+        )
+    ):
+        raise SystemExit("Missing site revision or unsafe logging configuration")
+    return site["lastModifiedTimeUtc"]
+
+
+def operator_site_check(azure, site_id, group, site):
+    """Privileged reads stay in the operator session. Return only a settings digest."""
+    logs = arm_properties(azure, site_id + "/config/logs")
+    if (
+        not logs.get("httpLogs")
+        or any(item.get("enabled") is not False for item in logs["httpLogs"].values())
+        or any(
+            logs.get(k, {}).get("enabled") is not False
+            for k in ("detailedErrorMessages", "failedRequestsTracing")
+        )
+    ):
+        raise SystemExit("Cannot verify HTTP logging and tracing are disabled")
+    diagnostics = json.loads(
+        azure(
+            "monitor",
+            "diagnostic-settings",
+            "list",
+            "--resource",
+            site_id,
+            "-o",
+            "json",
+        )
+    )
+    if isinstance(diagnostics, dict):
+        if diagnostics.get("nextLink"):
+            raise SystemExit("Incomplete diagnostic export list")
+        diagnostics = diagnostics["value"]
+    if any(
+        log.get("enabled") is not False
+        for export in diagnostics
+        for log in export["logs"]
+    ):
+        raise SystemExit("Review site diagnostic exports before production release")
+    rows = json.loads(
+        azure(
+            "webapp",
+            "config",
+            "appsettings",
+            "list",
+            "-g",
+            group,
+            "-n",
+            site,
+            "-o",
+            "json",
+        )
+    )
+    settings = {r["name"]: r["value"] for r in rows}
+    if len(rows) != 6 or set(settings) != {
+        "KF_PACKAGE_LOADER",
+        "KF_EDGE_STATE",
+        "KF_GATEWAY_SHA",
+        "KF_PACKAGE_URL",
+        "KF_PACKAGE_SHA",
+        "WEBSITES_ENABLE_APP_SERVICE_STORAGE",
+    }:
+        raise SystemExit("Unexpected effective site settings")
+    return digest(settings)
+
+
+def checked_settings(binding, evidence):
+    try:
+        check = json.loads(evidence)
+        if (
+            check["binding"] == binding
+            and re.fullmatch("[a-f0-9]{64}", check["settings_sha"])
+            and 0 <= time.time() - check["checked"] <= 1800
+        ):
+            return check["settings_sha"]
+    except (KeyError, ValueError, TypeError):
+        pass
+    raise SystemExit(
+        "Fresh operator check required for this commit, target and live site revision"
+    )
+
+
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument(
         "operation",
         choices=[
             "preview",
+            "operator-check",
             "provision-foundation",
             "provision-blocked",
             "activate-synthetic",
@@ -665,7 +766,7 @@ def main():
     cli.add_argument("--approved", type=Path)
     cli.add_argument("--digest")
     args = cli.parse_args()
-    applying = args.operation != "preview"
+    applying = args.operation not in {"preview", "operator-check"}
     if applying and not (
         args.approved and args.digest and re.fullmatch("[0-9a-f]{64}", args.digest)
     ):
@@ -702,6 +803,35 @@ def main():
     def azure(*command):
         return run([*az, *command, "--subscription", sub, "--only-show-errors"])
 
+    production_release = state in {
+        "production",
+        "production-blocked",
+        "rollback",
+        "rollback-blocked",
+    }
+    if args.operation == "operator-check" and not production_release:
+        cli.error("Select the production or rollback target for the operator check")
+    if production_release:
+        site_id = f"/subscriptions/{sub}/resourceGroups/{group}/providers/Microsoft.Web/sites/{site}"
+        revision = public_site_check(azure, site_id)
+        binding = digest([commit, state, site_id.lower(), revision])
+        if args.operation == "operator-check":
+            settings_sha = operator_site_check(azure, site_id, group, site)
+            if public_site_check(azure, site_id) != revision:
+                raise SystemExit("Site changed during operator inspection")
+            print(
+                json.dumps(
+                    {
+                        "binding": binding,
+                        "settings_sha": settings_sha,
+                        "checked": int(time.time()),
+                    }
+                )
+            )
+            return
+        settings_sha = checked_settings(
+            binding, os.environ.get("KF_OPERATOR_CHECK", "")
+        )
     _, package_sha, code_sha = package()
     rollback = state in {"rollback", "rollback-blocked"}
     if bool(args.baseline) != rollback:
@@ -730,7 +860,6 @@ def main():
         package_sha, code_sha = baseline["packageSha"], baseline["gatewaySha"]
     with tempfile.TemporaryDirectory() as temp:
         template = Path(temp) / "template.json"
-        production_release = rollback or state in {"production", "production-blocked"}
         run(
             [
                 bicep(),
@@ -754,6 +883,8 @@ def main():
             "template_sha": digest(json.loads(template.read_bytes())),
             "template": json.loads(template.read_bytes()),
         }
+        if production_release:
+            inputs["settings_sha"] = settings_sha
         deployment = [
             "-g",
             group,
@@ -806,82 +937,18 @@ def main():
                 "json",
             )
         )
-        if production_release:
-            site_id = f"/subscriptions/{sub}/resourceGroups/{group}/providers/Microsoft.Web/sites/{site}"
-            logs = json.loads(
-                azure(
-                    "rest",
-                    "--method",
-                    "get",
-                    "--url",
-                    "https://management.azure.com"
-                    + site_id
-                    + "/config/logs?api-version=2024-11-01",
-                    "-o",
-                    "json",
-                )
-            )["properties"]
-            if any(
-                v.get("enabled")
-                for v in logs.get("httpLogs", {}).values()
-                if isinstance(v, dict)
-            ) or any(
-                logs.get(k, {}).get("enabled")
-                for k in ("detailedErrorMessages", "failedRequestsTracing")
-            ):
-                raise SystemExit(
-                    "Disable HTTP logging and diagnostics before production release"
-                )
-            diag = json.loads(
-                azure(
-                    "monitor",
-                    "diagnostic-settings",
-                    "list",
-                    "--resource",
-                    site_id,
-                    "-o",
-                    "json",
-                )
-            )
-            for dest in diag if isinstance(diag, list) else diag["value"]:
-                if any(log.get("enabled") for log in dest.get("logs", [])):
-                    raise SystemExit(
-                        "Review site diagnostic exports before production release"
-                    )
-        if production_release:
-            settings = json.loads(
-                azure(
-                    "webapp",
-                    "config",
-                    "appsettings",
-                    "list",
-                    "-g",
-                    group,
-                    "-n",
-                    site,
-                    "-o",
-                    "json",
-                )
-            )
-            inputs["live_settings"] = {item["name"]: item["value"] for item in settings}
-            if set(inputs["live_settings"]) != {
-                "KF_PACKAGE_LOADER",
-                "KF_EDGE_STATE",
-                "KF_GATEWAY_SHA",
-                "KF_PACKAGE_URL",
-                "KF_PACKAGE_SHA",
-                "WEBSITES_ENABLE_APP_SERVICE_STORAGE",
-            }:
-                raise SystemExit(
-                    "Unexpected live settings; capture and review before replacing them"
-                )
         manifest = inspect_plan(raw, inputs)
         if production_release:
-            manifest["previous_settings_sha"] = digest(inputs["live_settings"])
+            manifest["previous_settings_sha"] = inputs["settings_sha"]
+            manifest["site_revision_binding"] = binding
         seal = digest(manifest)
         if applying:
             original = json.loads(args.approved.read_bytes())
             require_review(manifest, original, args.digest)
+            if production_release:
+                if public_site_check(azure, site_id) != revision:
+                    raise SystemExit("Site changed after what-if")
+                checked_settings(binding, os.environ["KF_OPERATOR_CHECK"])
             azure(
                 "deployment",
                 "group",
