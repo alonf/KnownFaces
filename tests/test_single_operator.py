@@ -46,52 +46,42 @@ def inputs():
     blocked["target_sha"] = digest([group, params])
     pre = dict(blocked, preflight_only=True)
     del pre["previous_settings_sha"]
-    graph = {
-        "digest": "9" * 64,
-        "diff": {
-            "chatgpt": {
-                "desiredGrant": [
-                    "knownfaces." + s for s in ("intake", "label", "read", "recognize")
-                ]
-            },
-            "photo-review": {"desiredGrant": ["knownfaces.photo.view"]},
-        },
-    }
-    return (
-        blocked,
-        [
-            dict(pre, preflight_identity_sha="a" * 64),
-            dict(pre, preflight_identity_sha="b" * 64),
-        ],
-        graph,
-        {"commit": "1" * 40},
-        env,
-    )
+    pre["preflight_identity_sha"] = "a" * 64
+    return pre, "migration", env
 
 
-@pytest.mark.parametrize(
-    "change", ["missing", "wrong-sha", "drift", "target", "enroll", "same-identity"]
-)
+@pytest.mark.parametrize("change", ["wrong-sha", "mode", "target", "write-manifest"])
 def test_bundle_rejects_mismatches(inputs, change):
-    blocked, pre, graph, home, env = inputs
-    if change == "missing":
-        pre.pop()
-    elif change == "same-identity":
-        pre[1]["preflight_identity_sha"] = pre[0]["preflight_identity_sha"]
-    elif change == "wrong-sha":
-        pre[1]["commit"] = "a" * 40
-    elif change == "drift":
-        pre[0]["plan_sha"] = "b" * 64
+    pre, mode, env = inputs
+    if change == "wrong-sha":
+        pre["commit"] = "a" * 40
+    elif change == "mode":
+        mode = "unsafe"
     elif change == "target":
         env["KF_GROUP"] = "other"
     else:
-        graph["diff"]["chatgpt"]["desiredGrant"].append("knownfaces.enroll")
+        pre["previous_settings_sha"] = "b" * 64
     with pytest.raises(SystemExit):
-        release.assemble(*inputs)
+        release.assemble(pre, mode, env, baseline="9" * 64)
+
+
+def test_apply_identity_repeats_exact_preview(inputs):
+    pre, _, _ = inputs
+    bundle = release.assemble(*inputs, baseline="9" * 64)
+    valid = dict(pre, preflight_identity_sha="b" * 64)
+    release.check_apply_identity(bundle, valid)
+    for replacement in (
+        pre,
+        dict(valid, plan_sha="0" * 64),
+        dict(valid, commit="0" * 40),
+        dict(valid, preflight_only=False),
+    ):
+        with pytest.raises(SystemExit):
+            release.check_apply_identity(bundle, replacement)
 
 
 def test_approval_is_for_this_owner_digest_main_and_run(inputs):
-    bundle = release.assemble(*inputs)
+    bundle = release.assemble(*inputs, baseline="9" * 64)
     env = inputs[-1]
     seal = digest(bundle)
     branch = {"protected": True, "commit": {"sha": env["GITHUB_SHA"]}}
@@ -105,6 +95,10 @@ def test_approval_is_for_this_owner_digest_main_and_run(inputs):
     def api(path):
         return branch if path.endswith("/branches/main") else [approval]
 
+    with pytest.raises(SystemExit):
+        release.check_approval(bundle, "0" * 64, env, api)
+    with pytest.raises(SystemExit):
+        release.check_approval(dict(bundle, mode="routine"), seal, env, api)
     release.check_approval(bundle, seal, {**env, "GITHUB_ACTOR_ID": "17"}, api)
     for field, value in [
         ("comment", "approve"),
@@ -130,10 +124,11 @@ def test_approval_is_for_this_owner_digest_main_and_run(inputs):
 
 
 def test_activation_rejects_foreign_resources_or_drift(inputs):
-    bundle = release.assemble(*inputs)
+    bundle = release.assemble(*inputs, baseline="9" * 64)
     resources = bundle["activation_resources"]
     active = dict(
-        inputs[0],
+        bundle["blocked"],
+        previous_settings_sha="5" * 64,
         state="production",
         target_sha=bundle["activation_target_sha"],
         changes=[
@@ -154,7 +149,7 @@ def test_activation_rejects_foreign_resources_or_drift(inputs):
 
 
 def test_publish_requires_both_completed_jobs_on_same_run(inputs):
-    manifest, _, _, _, env = inputs
+    manifest, _, env = inputs
     env = dict(
         env,
         OPERATION="publish-gateway",
@@ -200,7 +195,7 @@ def test_publish_requires_both_completed_jobs_on_same_run(inputs):
 
 
 def test_emergency_close_only_changes_pinned_site(inputs, monkeypatch):
-    bundle = release.assemble(*inputs)
+    bundle = release.assemble(*inputs, baseline="9" * 64)
     calls = []
 
     def azure(*args):
@@ -216,3 +211,249 @@ def test_emergency_close_only_changes_pinned_site(inputs, monkeypatch):
     with pytest.raises(SystemExit):
         release.close_site(dict(bundle, target_id_sha="foreign"), inputs[-1])
     assert len(calls) == 2
+
+
+def test_workflow_credentials_and_release_order():
+    from pathlib import Path
+    import yaml
+
+    workflow = yaml.safe_load(Path(".github/workflows/production.yml").read_text())
+    jobs = workflow["jobs"]
+    assert workflow["permissions"] == {}
+
+    def deps(name):
+        needs = jobs[name].get("needs", [])
+        direct = {needs} if isinstance(needs, str) else set(needs)
+        return direct.union(*(deps(job) for job in direct))
+
+    assert {job for job in jobs if "owner" not in deps(job)} == {"preview", "owner"}
+    assert jobs["preview"]["environment"] == "knownfaces-preview"
+    assert not any(k in jobs["preview"] for k in ("strategy", "needs"))
+    assert "github.ref_protected" in jobs["preview"]["if"]
+    assert "refs/heads/main" in jobs["preview"]["if"]
+    assert jobs["owner"]["environment"] == "knownfaces-production"
+    assert jobs["owner"]["permissions"] == {"contents": "read", "actions": "read"}
+    assert jobs["preview"]["permissions"] == {
+        "contents": "read",
+        "actions": "read",
+        "id-token": "write",
+    }
+    expected_env = {
+        "preview": "preview",
+        "apply-readiness": "apply",
+        "publisher-readiness": "publish",
+        "block": "apply",
+        "publish": "publish",
+        "activate": "apply",
+    }
+    for name, job in jobs.items():
+        assert job["runs-on"] == "ubuntu-24.04"
+        if name != "preview":
+            assert (
+                "if" not in job
+            )  # Default success() propagates skipped and failed prerequisites.
+        operations = json.dumps(job["steps"])
+        assert all(
+            word not in operations
+            for word in [
+                "production_operator",
+                "configure_entra",
+                "ssh ",
+                "graph.microsoft",
+                "KF_OPERATOR_WRITE_CLIENT_ID",
+            ]
+        )
+        if name in expected_env:
+            assert job["environment"] == "knownfaces-" + expected_env[name]
+            logins = [
+                s for s in job["steps"] if s.get("uses", "").startswith("azure/login@")
+            ]
+            assert (
+                len(logins) == 1
+                and logins[0]["with"]["client-id"] == "${{ secrets.AZURE_CLIENT_ID }}"
+            )
+        else:
+            assert (
+                "id-token" not in job["permissions"] and "azure/login" not in operations
+            )
+    assert {"apply-readiness", "publisher-readiness"} <= deps("backup")
+    assert "backup" in deps("block") and "block" in deps("publish")
+    assert "publish" in deps("home") and "home" in deps("activate")
+    opening = next(s for s in jobs["activate"]["steps"] if s.get("id") == "open")
+    assert "if" not in opening and "activate-production" in opening["run"]
+    assert jobs["home"]["permissions"]["statuses"] == "read"
+
+
+def test_only_fresh_owner_success_for_exact_stage_can_unlock(inputs):
+    from datetime import datetime, timezone
+
+    bundle = release.assemble(*inputs, baseline="9" * 64)
+    stage = "home"
+    row = dict(
+        context=release.receipt_context(bundle, stage),
+        state="success",
+        creator={"id": 17},
+        description="a" * 64 + " " + "b" * 64,
+        created_at=datetime.now(timezone.utc).isoformat(),
+    )
+    assert release.read_receipt([row], bundle, stage, "17")["settings_sha"] == "b" * 64
+    for changed in [
+        dict(row, creator={"id": 18}),
+        dict(row, context=release.receipt_context(bundle, "backup")),
+        dict(row, context=release.receipt_context(dict(bundle, run="45"), stage)),
+    ]:
+        assert release.read_receipt([changed], bundle, stage, "17") is None
+    for rows in (
+        [dict(row, state="failure")],
+        [row, row],
+        [dict(row, created_at="2020-01-01T00:00:00Z")],
+    ):
+        with pytest.raises(SystemExit):
+            release.read_receipt(rows, bundle, stage, "17")
+
+
+@pytest.mark.parametrize(
+    "mode,fails", [("migration", True), ("routine", True), ("routine", False)]
+)
+def test_rollout_receipt_requires_verified_home(
+    inputs, monkeypatch, tmp_path, mode, fails
+):
+    from scripts import production_operator as op
+
+    pre, _, env = inputs
+    bundle = release.assemble(pre, mode, env, baseline="9" * 64)
+    calls = []
+    home = dict(
+        commit=(release.MIGRATION_BASE if mode == "migration" else env["GITHUB_SHA"]),
+        volume_sha="f" * 64,
+        policy_sha="0" * 64,
+    )
+    (tmp_path / "policy.json").write_text("{}")
+
+    def record(name):
+        return lambda *a, **k: calls.append(name)
+
+    for name in (
+        "check_approval",
+        "wait_jobs",
+        "module",
+        "backup",
+        "blocked_site",
+        "verify_publisher_grant",
+        "install_home",
+    ):
+        monkeypatch.setattr(op, name, record(name))
+    monkeypatch.setattr(op, "snapshot", lambda *a: home)
+    expected = dict(
+        binding=bundle["blocked"]["site_revision_binding"], settings_sha="9" * 64
+    )
+    monkeypatch.setattr(op, "evidence", lambda *a: expected)
+
+    def receipt(repo, bundle, stage, state, description):
+        calls.append((stage, state))
+
+    monkeypatch.setattr(op, "post_receipt", receipt)
+
+    def graph_preview(*args):
+        assert mode == "migration"
+        return dict(digest=bundle["graph_sha"], diff=bundle["migration"])
+
+    monkeypatch.setattr(op, "graph_preview", graph_preview)
+
+    def rejected(*args):
+        raise SystemExit("Installed policy mismatch")
+
+    monkeypatch.setattr(op, "migrate", rejected)
+
+    def routine(*a):
+        assert mode == "routine"
+        if fails and ("backup", "success") in calls:
+            rejected()
+
+    monkeypatch.setattr(op, "verify_routine", routine)
+
+    def run():
+        op.private_steps(
+            bundle,
+            digest(bundle),
+            tmp_path / "config",
+            {"repository": "test/test"},
+            tmp_path,
+            env,
+        )
+
+    if fails:
+        with pytest.raises(SystemExit, match="policy mismatch"):
+            run()
+        assert calls[-1] == ("home", "failure") and ("home", "success") not in calls
+    else:
+        run()
+        assert calls[-1] == ("home", "success")
+    assert (
+        calls.index("backup")
+        < calls.index(("backup", "success"))
+        < calls.index("blocked_site")
+    )
+
+
+def test_one_time_migration_preserves_previously_reviewed_grants(inputs):
+    bundle = release.assemble(*inputs, baseline="9" * 64)
+    delta = {"add": ["knownfaces.label"], "remove": []}
+    assert bundle["migration"]["chatgpt"]["permissions"] == delta
+    assert bundle["migration"]["chatgpt"]["singleUserGrant"] == delta
+    assert bundle["migration"]["photo-review"]["desiredGrant"] == [
+        "knownfaces.photo.view"
+    ]
+    assert "knownfaces.enroll" not in bundle["migration"]["chatgpt"]["desiredGrant"]
+
+
+def test_workstation_requires_exact_scoped_blob_role(monkeypatch):
+    from scripts import production_operator as op
+
+    cfg = dict(
+        subscription="sub", resourceGroup="group", siteName="site", trustGroup="trust"
+    )
+    container = "/account/blobServices/default/containers/gateway"
+    row = {
+        "scope": container,
+        "principalId": "publisher",
+        "roleDefinitionId": "/roles/writer",
+    }
+    verbs = [
+        "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/" + v
+        for v in ("read", "write")
+    ]
+
+    def arm(*args):
+        if args[0] == "identity":
+            return "publisher"
+        if args[0] == "storage":
+            return ["/account"]
+        if args[0] == "role":
+            return [row]
+        return {
+            "properties": {
+                "permissions": [{"dataActions": verbs, "notDataActions": []}]
+            }
+        }
+
+    monkeypatch.setattr(op, "azure", arm)
+    op.verify_publisher_grant(cfg)
+    verbs.pop()
+    with pytest.raises(SystemExit):
+        op.verify_publisher_grant(cfg)
+
+
+def test_receipt_rejects_private_settings_drift(inputs):
+    from datetime import datetime, timezone
+
+    bundle = release.assemble(*inputs, baseline="9" * 64)
+    row = dict(
+        context=release.receipt_context(bundle, "backup"),
+        state="success",
+        creator={"id": 17},
+        description=bundle["blocked"]["site_revision_binding"] + " " + "0" * 64,
+        created_at=datetime.now(timezone.utc).isoformat(),
+    )
+    with pytest.raises(SystemExit):
+        release.read_receipt([row], bundle, "backup", "17")

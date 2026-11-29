@@ -329,6 +329,7 @@ def inspect_plan(raw, inputs):
     ):
         raise ValueError("Incomplete what-if or provider diagnostics")
     prefix = inputs["group_id"].lower() + "/providers/"
+    active_settings = {}
     reviewed = []
     for change in changes:
         rid = change["resourceId"].lower()
@@ -436,6 +437,11 @@ def inspect_plan(raw, inputs):
                     if inputs["state"] == "rollback"
                     else "production",
                 )
+                if inputs["state"] == "production" and rid == site_id + "/config/web":
+                    settings = change["after"]["properties"]["appSettings"]
+                    active_settings["active_settings_sha"] = digest(
+                        {item["name"]: item["value"] for item in settings}
+                    )
         inspected, proofs = review_generated_fields(change, kind, inputs)
         if re.search(
             r"\[\s*[a-z][\w.]*\s*\(|\*{4,}|<redacted>", json.dumps(inspected), re.I
@@ -488,6 +494,7 @@ def inspect_plan(raw, inputs):
         "gateway_sha": inputs["parameters"]["gatewaySha"],
         "changes": sorted(reviewed, key=lambda item: item["resource_id_sha"]),
         "plan_sha": digest(ordered),
+        **active_settings,
     }
 
 
@@ -765,10 +772,17 @@ def main():
         type=Path,
         help="Operator-only saved gateway hashes and loader for rollback",
     )
+    cli.add_argument(
+        "--validate-write-access",
+        action="store_true",
+        help="Ask ARM to validate deployment permissions without deployment",
+    )
     cli.add_argument("--record", type=Path)
     cli.add_argument("--approved", type=Path)
     cli.add_argument("--digest")
     args = cli.parse_args()
+    if args.validate_write_access and args.operation != "preflight":
+        cli.error("Write-access validation is for the post-approval apply preflight")
     applying = args.operation not in {"preview", "operator-check", "preflight"}
     if args.operation == "preflight" and args.target != "production-blocked":
         cli.error("Read-only identity preflight checks the production-blocked target")
@@ -941,7 +955,7 @@ def main():
                 "what-if",
                 *deployment,
                 "--validation-level",
-                "ProviderNoRbac",
+                "Provider" if args.validate_write_access else "ProviderNoRbac",
                 "--result-format",
                 "FullResourcePayloads",
                 "--no-pretty-print",

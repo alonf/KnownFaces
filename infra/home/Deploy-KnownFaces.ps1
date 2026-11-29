@@ -8,6 +8,7 @@ param(
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9.-]*$')] [string] $SshHost,
     [ValidatePattern('^[a-z_][a-z0-9_-]*$')] [string] $SshUser = 'bridge',
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9.-]*$')] [string] $HostKeyAlias,
+    [string] $SshConfigFile,
     [string] $SwitchName,
     [string] $SshPublicKeyPath,
     [string] $PolicyPath,
@@ -31,6 +32,7 @@ function Run([string] $Exe,[string[]] $Arguments) {
 $null = Get-Command git,ssh,scp -CommandType Application
 Run git @('-C',$root,'cat-file','-e',"${Release}:infra/home/install.sh")
 $sshOptions = @('-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=12')
+if ($SshConfigFile) { $sshOptions += @('-F',(Resolve-Path -LiteralPath $SshConfigFile).Path) }
 if ($HostKeyAlias) { $sshOptions += @('-o',"HostKeyAlias=$HostKeyAlias") }
 if ($Mode -eq 'New') {
     $guestInfo = & "$PSScriptRoot/New-KnownFacesGuest.ps1" -VMName $VMName -SwitchName $SwitchName -SshPublicKeyPath $SshPublicKeyPath -Create:($Action -eq 'Install')

@@ -1,25 +1,34 @@
-"""Private release steps on an already authorized, deployment-only operator runner."""
+"""Run the approved private release steps from the owner's trusted workstation."""
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from scripts.azure_release import digest
 from scripts.bootstrap_infra import azure, config
-from scripts.production_release import check_bundle, output, read
+from scripts.production_release import (
+    MIGRATION_BASE,
+    check_approval,
+    read,
+    receipt_context,
+    target,
+)
+from scripts.release_identity_gate import github_api
 
 
 def cmd(args, *, data=None):
     result = subprocess.run(args, capture_output=True, input=data)
     if result.returncode:
         raise SystemExit(
-            f"{Path(args[0]).stem} failed during private release step (exit {result.returncode})"
+            f"{Path(args[0]).stem} {args[2] if args[1:2] == ['-m'] else ''} failed on the workstation (exit {result.returncode})"
         )
     return result.stdout
 
@@ -28,10 +37,38 @@ def module(name, *args):
     return cmd([sys.executable, "-m", "scripts." + name, *map(str, args)])
 
 
+def workstation_ssh(record_path, private):
+    record = read(record_path)
+    addr = ipaddress.IPv4Address(record["address"])
+    if not any(
+        addr in ipaddress.ip_network(net)
+        for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    ):
+        raise SystemExit("Expected the private Hyper-V guest address")
+    alias, user = record["alias"], record["user"]
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", alias) or not re.fullmatch(
+        r"[a-z_][a-z0-9_-]*", user
+    ):
+        raise SystemExit("Invalid private guest record")
+    line = record["knownHostsLine"].strip()
+    if not re.fullmatch(re.escape(alias) + r" ssh-ed25519 [A-Za-z0-9+/]+=*", line):
+        raise SystemExit("Expected the independently pinned guest host key")
+    hosts = private / "known_hosts"
+    hosts.write_text(line + "\n", encoding="ascii")
+    conf = private / "ssh_config"
+    conf.write_text(
+        f'Host knownfaces-release\n  HostName {addr}\n  User {user}\n  HostKeyAlias {alias}\n  UserKnownHostsFile "{hosts.as_posix()}"\n  GlobalKnownHostsFile none\n  StrictHostKeyChecking yes\n  BatchMode yes\n',
+        encoding="utf8",
+    )
+    os.environ["KF_RELEASE_SSH_CONFIG"] = str(conf)
+
+
 def guest(command, *, data=None):
     return cmd(
         [
             "ssh",
+            "-F",
+            os.environ["KF_RELEASE_SSH_CONFIG"],
             "-o",
             "BatchMode=yes",
             "-o",
@@ -83,6 +120,20 @@ def snapshot(private):
     )
     if not re.fullmatch("[A-Za-z0-9_-]+", volume):
         raise SystemExit("Missing named gallery volume")
+    for service in ("local", "mcp", "listener"):
+        detail = (
+            guest(
+                "sudo -n docker inspect --format '{{.State.Health.Status}} {{index .Config.Labels \"org.opencontainers.image.revision\"}}' knownfaces-home-"
+                + service
+                + "-1"
+            )
+            .decode()
+            .strip()
+        )
+        if detail != "healthy " + sha:
+            raise SystemExit(
+                "Unhealthy container or unexpected image revision: " + service
+            )
     guest("curl -fsS --max-time 5 http://127.0.0.1:8093/health")
     return {
         "commit": sha,
@@ -102,7 +153,7 @@ def graph_preview(args):
 def evidence(state):
     data = json.loads(module("azure_release", "operator-check", "--target", state))
     os.environ["KF_OPERATOR_CHECK"] = json.dumps(data, separators=(",", ":"))
-    return os.environ["KF_OPERATOR_CHECK"]
+    return data
 
 
 def backup(run_id):
@@ -124,228 +175,416 @@ chmod 0600 "$dir/gallery.db"
 KF_BACKUP""")
 
 
-def writer_access(cfg):
-    # Verify existing app-only directory authorization using Graph GETs only.
-    root = "https://graph.microsoft.com/v1.0/"
+def wait_jobs(repo, bundle, names):
+    path = f"repos/{repo}/actions/runs/{bundle['run']}"
+    until = time.monotonic() + 3300
+    while time.monotonic() < until:
+        run = github_api(path)
+        if (
+            run["path"] != ".github/workflows/production.yml"
+            or run["event"] != "workflow_dispatch"
+            or run["head_sha"] != bundle["blocked"]["commit"]
+            or run["head_branch"] != "main"
+            or run["run_attempt"] != 1
+            or run["status"] not in ("in_progress", "queued", "waiting")
+        ):
+            raise SystemExit(
+                "Expected the active first attempt of the approved production run"
+            )
+        jobs = github_api(path + "/jobs?filter=latest&per_page=100")["jobs"]
+        selected = [j for j in jobs if j["name"] in names]
+        if any(j["conclusion"] not in (None, "success") for j in selected):
+            raise SystemExit("A required GitHub job failed or was skipped")
+        if sorted(j["name"] for j in selected) == sorted(names) and all(
+            j["conclusion"] == "success" for j in selected
+        ):
+            return
+        time.sleep(15)
+    raise SystemExit("GitHub release stage timed out")
 
-    def get(path):
-        page = azure("rest", "--method", "get", "--url", root + path)
-        if page.get("@odata.nextLink"):
-            raise SystemExit("Cannot verify paginated operator permissions")
-        return page
 
-    client = os.environ["EXPECTED_CLIENT"]
-    if not re.fullmatch(r"[0-9a-fA-F-]{36}", client):
-        raise SystemExit("Expected a dedicated operator client")
-    me = get(f"servicePrincipals(appId='{client}')")["id"]
-    graph = get(
-        "servicePrincipals(appId='00000003-0000-0000-c000-000000000000')?$select=id,appRoles"
+def post_receipt(repo, bundle, stage, state, description):
+    body = {
+        "state": state,
+        "context": receipt_context(bundle, stage),
+        "description": description,
+    }
+    cmd(
+        [
+            "gh",
+            "api",
+            "--method",
+            "POST",
+            f"repos/{repo}/statuses/{bundle['blocked']['commit']}",
+            "--input",
+            "-",
+        ],
+        data=json.dumps(body).encode(),
     )
-    assigned = {
-        x["appRoleId"]
-        for x in get(f"servicePrincipals/{me}/appRoleAssignments")["value"]
-        if x["resourceId"] == graph["id"]
-    }
-    roles = {
-        x["value"] for x in graph["appRoles"] if x["id"] in assigned and x["isEnabled"]
-    }
-    if not roles & {
-        "DelegatedPermissionGrant.ReadWrite.All",
-        "Directory.ReadWrite.All",
-    }:
-        raise SystemExit("Existing operator lacks verified delegated-consent authority")
-    if roles & {"Application.ReadWrite.All", "Directory.ReadWrite.All"}:
-        return
-    if "Application.ReadWrite.OwnedBy" not in roles:
-        raise SystemExit("Existing operator lacks verified registration authority")
-    from urllib.parse import urlencode
 
-    for suffix in ("api", "chatgpt", "photo-review"):
-        query = urlencode(
-            {
-                "$filter": f"displayName eq '{cfg['siteName']}-{suffix}'",
-                "$select": "id,appId",
-            }
+
+def blocked_site(cfg):
+    from scripts.azure_release import arm_properties, azure_cli, run
+
+    def arm(*args):
+        return run(
+            [
+                *azure_cli(),
+                *args,
+                "--subscription",
+                cfg["subscription"],
+                "--only-show-errors",
+            ]
         )
-        for app in get("applications?" + query)["value"]:
-            if me not in {
-                x["id"]
-                for x in get(f"applications/{app['id']}/owners?$select=id")["value"]
-            }:
+
+    rid = f"/subscriptions/{cfg['subscription']}/resourceGroups/{cfg['resourceGroup']}/providers/Microsoft.Web/sites/{cfg['siteName']}"
+    if (
+        arm_properties(arm, rid).get("publicNetworkAccess") != "Disabled"
+        or arm_properties(arm, rid + "/config/web").get(
+            "ipSecurityRestrictionsDefaultAction"
+        )
+        != "Deny"
+    ):
+        raise SystemExit(
+            "Expected blocked public ingress and default-deny web configuration"
+        )
+
+
+def verify_publisher_grant(cfg):
+    # Use the operator's existing ARM inventory access after the gate, before backup.
+    sub, group = cfg["subscription"], cfg["resourceGroup"]
+    principal = azure(
+        "identity",
+        "show",
+        "--subscription",
+        sub,
+        "-g",
+        cfg["trustGroup"],
+        "-n",
+        cfg["siteName"] + "-publish",
+        "--query",
+        "principalId",
+    )
+    accounts = azure(
+        "storage",
+        "account",
+        "list",
+        "--subscription",
+        sub,
+        "-g",
+        group,
+        "--query",
+        "[].id",
+    )
+    if len(accounts) != 1:
+        raise SystemExit("Expected the dedicated package account")
+    scope = accounts[0] + "/blobServices/default/containers/gateway"
+    assignments = azure(
+        "role", "assignment", "list", "--subscription", sub, "--scope", scope
+    )
+    prefix = "microsoft.storage/storageaccounts/blobservices/containers/blobs/"
+    for assignment in assignments:
+        if (
+            assignment["scope"].lower() != scope.lower()
+            or assignment["principalId"] != principal
+            or assignment.get("condition")
+        ):
+            continue
+        definition = azure(
+            "rest",
+            "--method",
+            "get",
+            "--url",
+            "https://management.azure.com"
+            + assignment["roleDefinitionId"]
+            + "?api-version=2022-04-01",
+        )
+        for grant in definition["properties"]["permissions"]:
+            if {x.lower() for x in grant["dataActions"]} == {
+                prefix + "read",
+                prefix + "write",
+            } and not grant["notDataActions"]:
+                return
+    raise SystemExit(
+        "Missing scoped publisher read/write grant on the reviewed package container"
+    )
+
+
+def check_production_policy(path, cfg):
+    from knownfaces.remote_policy import RemotePolicy
+
+    policy = RemotePolicy.load(path)
+    photo = policy.photo_review
+    origin = "https://" + cfg["siteName"] + ".azurewebsites.net"
+    if (
+        not photo
+        or not photo.browser_client_id
+        or photo.app_origin != origin
+        or photo.network != "internet"
+        or str(policy.authorized_user_oid) != cfg["authorizedUser"]
+        or policy.resource != origin + "/mcp"
+        or policy.manage_enabled
+        or not policy.read_enabled
+        or not policy.recognize_enabled
+        or set(photo.permissions) != {"intake", "label"}
+    ):
+        raise SystemExit(
+            "Installed production policy does not match the reviewed permissions"
+        )
+
+
+def check_policy_mounts(policy_path):
+    expected = hashlib.sha256(policy_path.read_bytes()).hexdigest()
+    for service, path in (("mcp", "/policy.json"), ("local", "/review/policy.json")):
+        if (
+            guest(f"sudo -n docker exec knownfaces-home-{service}-1 sha256sum {path}")
+            .decode()
+            .split()[0]
+            != expected
+        ):
+            raise SystemExit(
+                "Effective container policy differs from the installed policy"
+            )
+
+
+def verify_routine(home, private, cfg, release):
+    check_policy_mounts(private / "policy.json")
+    check_production_policy(private / "policy.json", cfg)
+    cmd(["git", "merge-base", "--is-ancestor", home["commit"], release])
+
+
+def install_home(release, policy=None):
+    user = next(
+        x.split()[1]
+        for x in cmd(
+            [
+                "ssh",
+                "-F",
+                os.environ["KF_RELEASE_SSH_CONFIG"],
+                "-G",
+                "knownfaces-release",
+            ]
+        )
+        .decode()
+        .splitlines()
+        if x.startswith("user ")
+    )
+    launcher = [
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        "infra/home/Deploy-KnownFaces.ps1",
+        "-Mode",
+        "Existing",
+        "-SshConfigFile",
+        os.environ["KF_RELEASE_SSH_CONFIG"],
+        "-SshHost",
+        "knownfaces-release",
+        "-SshUser",
+        user,
+        "-Release",
+        release,
+        "-Apply",
+    ]
+    cmd([*launcher, "-Action", "Update"])
+    if policy is not None:
+        cmd([*launcher, "-Action", "Policy", "-PolicyPath", str(policy)])
+
+
+def migrate(graph, plan, release, private, cfg):
+    module("configure_entra", *graph, "--apply", "--approved-digest", plan["digest"])
+    policy = private / "production-policy.json"
+    check_production_policy(policy, cfg)
+    install_home(release, policy)
+
+
+def private_steps(bundle, seal, cpath, cfg, private, env):
+    repo = cfg["repository"]
+    release = env["GITHUB_SHA"]
+    check_approval(bundle, seal, env, github_api)
+    wait_jobs(
+        repo,
+        bundle,
+        ["owner", "read-only production preflight (apply)", "publisher-readiness"],
+    )
+    # A receipt is issued only after each local stage completes successfully.
+    stage = "backup"
+    try:
+        verify_publisher_grant(cfg)
+        home = snapshot(private)
+        if bundle["mode"] == "migration":
+            if home["commit"] != MIGRATION_BASE:
                 raise SystemExit(
-                    "Owned-by authority does not cover a release application"
+                    "Unexpected migration baseline. Review the installed release."
                 )
+            graph = graph_args(cpath, private)
+            plan = graph_preview(graph)
+            (private / "graph-before.json").write_text(json.dumps(plan, indent=2))
+            if (
+                plan["diff"] != bundle["migration"]
+                or plan["digest"] != bundle["graph_sha"]
+            ):
+                raise SystemExit(
+                    "Access diff differs. Review graph-before.json privately before a new release."
+                )
+        else:
+            verify_routine(home, private, cfg, release)
+        fresh = evidence("production-blocked")
+        if (
+            fresh["binding"] != bundle["blocked"]["site_revision_binding"]
+            or fresh["settings_sha"] != bundle["blocked"]["previous_settings_sha"]
+        ):
+            raise SystemExit("Site revision changed after the approved preview")
+        module(
+            "capture_gateway",
+            "--config",
+            cpath,
+            "--output",
+            private / "gateway-before.json",
+        )
+        (private / "home-before.json").write_text(json.dumps(home))
+        (private / "policy-before.json").write_bytes(
+            (private / "policy.json").read_bytes()
+        )
+        backup(bundle["run"])
+        post_receipt(
+            repo,
+            bundle,
+            stage,
+            "success",
+            fresh["binding"] + " " + fresh["settings_sha"],
+        )
+        stage = "home"
+        wait_jobs(repo, bundle, ["publish"])
+        check_approval(bundle, seal, env, github_api)
+        blocked_site(cfg)
+        if snapshot(private) != home:
+            raise SystemExit("Home changed since backup")
+        if bundle["mode"] == "migration":
+            if graph_preview(graph) != plan:
+                raise SystemExit("Directory state changed since backup")
+            migrate(graph, plan, release, private, cfg)
+            after = snapshot(private)
+            if (
+                after["commit"] != release
+                or after["volume_sha"] != home["volume_sha"]
+                or read(private / "policy.json")
+                != read(private / "production-policy.json")
+            ):
+                raise SystemExit("Installed release, gallery volume or policy mismatch")
+            check_policy_mounts(private / "policy.json")
+            verified = graph_preview(graph)["diff"]
+            if (
+                any(
+                    any(verified[role][field].values())
+                    for role in ("chatgpt", "photo-review")
+                    for field in ("permissions", "singleUserGrant")
+                )
+                or verified["api"]["scopes"]["add"]
+                or verified["photo-review"]["redirect"] != "keep"
+            ):
+                raise SystemExit("Directory verification failed")
+        else:
+            if home["commit"] != release:
+                install_home(release)
+            after = snapshot(private)
+            if after != dict(home, commit=release):
+                raise SystemExit(
+                    "Routine update changed the policy, gallery volume or installed revision"
+                )
+            verify_routine(after, private, cfg, release)
+        blocked_site(cfg)
+        fresh = evidence("production")
+        post_receipt(
+            repo,
+            bundle,
+            stage,
+            "success",
+            fresh["binding"] + " " + fresh["settings_sha"],
+        )
+    except (Exception, SystemExit, KeyboardInterrupt):
+        post_receipt(
+            repo,
+            bundle,
+            stage,
+            "failure",
+            "Workstation stopped. Consult private recovery record.",
+        )
+        raise
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("step", choices=["writer", "plan", "backup", "home"])
-    cli.add_argument("directory", type=Path)
+    cli.add_argument("--config", required=True, type=Path)
+    cli.add_argument("--connection", required=True, type=Path)
+    cli.add_argument("--run", required=True)
+    cli.add_argument("--digest", required=True)
     args = cli.parse_args()
-    dest = args.directory
-    dest.mkdir(parents=True, exist_ok=True)
-    cpath = Path(os.environ["KF_OPERATOR_CONFIG"]).resolve()
-    if cpath.is_relative_to(Path.cwd().resolve()):
-        raise SystemExit("Operator configuration belongs outside the checkout")
-    cfg = config(cpath)
     if (
-        cfg["repository"] != os.environ["GITHUB_REPOSITORY"]
-        or cfg["subscription"] != os.environ["AZURE_SUBSCRIPTION_ID"]
+        os.environ.get("GITHUB_ACTIONS")
+        or not re.fullmatch("[0-9]+", args.run)
+        or not re.fullmatch("[0-9a-f]{64}", args.digest)
     ):
-        raise SystemExit("Operator configuration disagrees with OIDC target")
+        cli.error("Run on the trusted workstation with the approved run ID and digest")
+    cpath = args.config.resolve()
+    if cpath.is_relative_to(Path.cwd().resolve()):
+        cli.error("Private configuration must be outside the checkout")
+    cfg = config(cpath)
+    repo = cfg["repository"]
+    if cmd(["git", "status", "--porcelain"]).strip():
+        cli.error("Use a clean checkout of the reviewed release")
+    sha = cmd(["git", "rev-parse", "HEAD"]).decode().strip()
+    owner = str(github_api("users/" + cfg["reviewer"])["id"])
+    if str(github_api("user")["id"]) != owner:
+        cli.error("The workstation gh session must be the configured owner")
+    env = dict(
+        GITHUB_REPOSITORY=repo,
+        GITHUB_SHA=sha,
+        GITHUB_RUN_ID=args.run,
+        GITHUB_RUN_ATTEMPT="1",
+        KF_OWNER_ID=owner,
+    )
+    # Download data only. Never execute code supplied by an artifact.
+    with tempfile.TemporaryDirectory() as tmp:
+        cmd(
+            [
+                "gh",
+                "run",
+                "download",
+                args.run,
+                "-R",
+                repo,
+                "-n",
+                "reviewed-release",
+                "-D",
+                tmp,
+            ]
+        )
+        bundle = read(Path(tmp) / "release.json")
+    check_approval(bundle, args.digest, env, github_api)
+    pins = cfg.get(
+        "publishTargets",
+        {
+            "production": f"/subscriptions/{cfg['subscription']}/resourceGroups/{cfg['resourceGroup']}/providers/Microsoft.Web/sites/{cfg['siteName']}"
+        },
+    )
     os.environ.update(
+        AZURE_SUBSCRIPTION_ID=cfg["subscription"],
         KF_GROUP=cfg["resourceGroup"],
         KF_SITE=cfg["siteName"],
         KF_LOCATION=cfg["location"],
+        KF_PUBLISH_TARGETS=json.dumps(pins),
     )
-    from scripts.production_release import target
-
-    target(os.environ)
-    account = azure("account", "show", "--subscription", cfg["subscription"])["user"]
-    if (
-        account.get("type") != "servicePrincipal"
-        or account.get("name", "").lower() != os.environ["EXPECTED_CLIENT"].lower()
-    ):
-        raise SystemExit("Expected the configured noninteractive operator identity")
-    cmd(["pwsh", "-NoProfile", "-Command", "exit 0"])
-    with tempfile.TemporaryDirectory() as directory:
-        private = Path(directory)
-        home = snapshot(private)
-        graph = graph_args(cpath, private)
-        plan = graph_preview(graph)
-        if args.step == "writer":
-            writer_access(cfg)
-            evidence("production-blocked")
-            (dest / "writer.json").write_text(
-                json.dumps({"graph": plan["digest"], "home": home})
-            )
-            return
-        if args.step == "plan":
-            evidence("production-blocked")
-            module(
-                "azure_release",
-                "preview",
-                "--target",
-                "production-blocked",
-                "--record",
-                dest / "blocked.json",
-            )
-            (dest / "graph.json").write_text(json.dumps(plan))
-            (dest / "home.json").write_text(json.dumps(home))
-            return
-        bundle = read(dest / "release.json")
-        check_bundle(bundle, os.environ["RELEASE_DIGEST"], os.environ)
-        if (
-            home != bundle["home"]
-            or plan != bundle["graph"]
-            or digest(
-                (
-                    target(os.environ)[0]
-                    + "/providers/Microsoft.Web/sites/"
-                    + cfg["siteName"]
-                ).lower()
-            )
-            != bundle["target_id_sha"]
-        ):
-            raise SystemExit("Home, target or Entra state changed after review")
-        if args.step == "backup":
-            fresh = evidence("production-blocked")
-            module(
-                "azure_release",
-                "preview",
-                "--target",
-                "production-blocked",
-                "--record",
-                private / "blocked.json",
-            )
-            if read(private / "blocked.json") != bundle["blocked"]:
-                raise SystemExit("Blocked what-if changed after approval")
-            run_id = os.environ["GITHUB_RUN_ID"]
-            baseline = private / "gateway-before.json"
-            module("capture_gateway", "--config", cpath, "--output", baseline)
-            backup(run_id)
-            for name, content in [
-                ("gateway-before.json", baseline.read_bytes()),
-                ("graph-before.json", json.dumps(plan["diff"]).encode()),
-            ]:
-                guest(
-                    f"sudo -n sh -c 'umask 077; set -C; cat > /var/backups/knownfaces/{run_id}/{name}'",
-                    data=content,
-                )
-            output("evidence", fresh)
-            return
-        from scripts.azure_release import arm_properties
-        from scripts.azure_release import azure_cli, run
-
-        def arm(*args):
-            return run(
-                [
-                    *azure_cli(),
-                    *args,
-                    "--subscription",
-                    cfg["subscription"],
-                    "--only-show-errors",
-                ]
-            )
-
-        rid = f"/subscriptions/{cfg['subscription']}/resourceGroups/{cfg['resourceGroup']}/providers/Microsoft.Web/sites/{cfg['siteName']}"
-        if (
-            arm_properties(arm, rid).get("publicNetworkAccess") != "Disabled"
-            or arm_properties(arm, rid + "/config/web").get(
-                "ipSecurityRestrictionsDefaultAction"
-            )
-            != "Deny"
-        ):
-            raise SystemExit(
-                "Home and directory changes require verified blocked ingress"
-            )
-        module(
-            "configure_entra", *graph, "--apply", "--approved-digest", plan["digest"]
-        )
-        policy = private / "production-policy.json"
-        generated = read(policy)
-        if (
-            generated["manage_enabled"]
-            or "enroll" in generated["photo_review"]["permissions"]
-        ):
-            raise SystemExit("Refusing unexpected enrollment or management grant")
-        user = next(
-            x.split()[1]
-            for x in cmd(["ssh", "-G", "knownfaces-release"]).decode().splitlines()
-            if x.startswith("user ")
-        )
-        launcher = [
-            "pwsh",
-            "-NoProfile",
-            "-File",
-            "infra/home/Deploy-KnownFaces.ps1",
-            "-Mode",
-            "Existing",
-            "-SshHost",
-            "knownfaces-release",
-            "-SshUser",
-            user,
-            "-Release",
-            os.environ["GITHUB_SHA"],
-            "-Apply",
-        ]
-        cmd([*launcher, "-Action", "Update"])
-        cmd([*launcher, "-Action", "Policy", "-PolicyPath", str(policy)])
-        after = snapshot(private)
-        if (
-            after["commit"] != os.environ["GITHUB_SHA"]
-            or after["volume_sha"] != home["volume_sha"]
-            or read(private / "policy.json") != generated
-        ):
-            raise SystemExit("Installed release, policy or gallery volume mismatch")
-        verified = graph_preview(graph)["diff"]
-        if any(
-            any(verified[role][field].values())
-            for role in ("photo-review", "chatgpt")
-            for field in ("permissions", "singleUserGrant")
-        ):
-            raise SystemExit("Directory consent differs after apply")
-        output("evidence", evidence("production"))
+    group, site = target(os.environ)
+    if (group + "/providers/Microsoft.Web/sites/" + site).lower() != bundle["target"]:
+        cli.error("Private configuration differs from approved ARM target")
+    private = cpath.parent / ("release-" + args.run)
+    private.mkdir(mode=0o700, exist_ok=False)
+    workstation_ssh(args.connection, private)
+    private_steps(bundle, args.digest, cpath, cfg, private, env)
+    print(
+        "Workstation verification complete. Follow activation and HTTPS checks in the approved run."
+    )
 
 
 if __name__ == "__main__":

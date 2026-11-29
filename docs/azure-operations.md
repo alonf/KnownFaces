@@ -6,7 +6,7 @@ The local service runs independently on 8093. The private pilot uses a different
 
 ## Run checks
 
-Pull requests and main builds run credential-free tests on GitHub-hosted Ubuntu. The local equivalent is `python -m scripts.ci`. Install Python 3.13, the packages in `requirements.txt`, pytest 9.2.0, Node 24, OpenSpec 2.1.1, Bicep 0.41.2 and Linux Docker. Keep camera IDs, access credentials, images, database files and release approval records out of source control.
+Pull requests and main builds run credential-free tests on GitHub-hosted Ubuntu. The local equivalent is `python -m scripts.ci`. Install Python 3.13, the packages in `requirements.txt`, pytest 9.2.0, PyYAML 6.0.3, Node 24, OpenSpec 2.1.1, Bicep 0.41.2 and Linux Docker. Keep camera IDs, access credentials, images, database files and release approval records out of source control.
 
 ## Azure setup and authority
 
