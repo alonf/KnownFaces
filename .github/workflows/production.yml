@@ -62,155 +62,21 @@ jobs:
           path: ${{ runner.temp }}/release/release.json
           if-no-files-found: error
           retention-days: 3
-  owner:
+  deploy:
+    name: Deploy approved production release
     needs: preview
-    runs-on: ubuntu-24.04
     environment: knownfaces-production
-    permissions: { contents: read, actions: read }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions: { contents: read, actions: read, statuses: read, id-token: write }
     env:
       RELEASE_DIGEST: ${{ needs.preview.outputs.digest }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      KF_GROUP: ${{ secrets.KF_GROUP }}
+      KF_SITE: ${{ secrets.KF_SITE }}
+      KF_LOCATION: ${{ secrets.KF_LOCATION }}
+      KF_PUBLISH_TARGETS: ${{ secrets.KF_PUBLISH_TARGETS }}
       GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: { persist-credentials: false }
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: reviewed-release
-          path: ${{ runner.temp }}/release
-      - run: python3 -m scripts.production_release approval
-  apply-readiness:
-    name: read-only production preflight (apply)
-    needs: [preview, owner]
-    runs-on: ubuntu-24.04
-    environment: knownfaces-apply
-    permissions: { contents: read, actions: read, id-token: write }
-    env:
-      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      KF_GROUP: ${{ secrets.KF_GROUP }}
-      KF_SITE: ${{ secrets.KF_SITE }}
-      KF_LOCATION: ${{ secrets.KF_LOCATION }}
-      KF_PUBLISH_TARGETS: ${{ secrets.KF_PUBLISH_TARGETS }}
-      RELEASE_DIGEST: ${{ needs.preview.outputs.digest }}
-      EXPECTED_CLIENT: ${{ secrets.AZURE_CLIENT_ID }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: { persist-credentials: false }
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: reviewed-release
-          path: ${{ runner.temp }}/release
-      - uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - run: |
-          test "$(az account show --query user.type -o tsv)" = servicePrincipal
-          test "$(az account show --query user.name -o tsv)" = "$EXPECTED_CLIENT"
-          python3 -m scripts.production_release target
-      - run: bash scripts/install-bicep.sh
-      - run: |
-          python3 -m scripts.azure_release preflight --validate-write-access --target production-blocked --record "$RUNNER_TEMP/release/apply.json"
-          python3 -m scripts.production_release check-apply
-  publisher-readiness:
-    needs: [preview, owner]
-    runs-on: ubuntu-24.04
-    environment: knownfaces-publish
-    permissions: { contents: read, actions: read, id-token: write }
-    env:
-      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      KF_GROUP: ${{ secrets.KF_GROUP }}
-      KF_SITE: ${{ secrets.KF_SITE }}
-      KF_LOCATION: ${{ secrets.KF_LOCATION }}
-      KF_PUBLISH_TARGETS: ${{ secrets.KF_PUBLISH_TARGETS }}
-      RELEASE_DIGEST: ${{ needs.preview.outputs.digest }}
-      EXPECTED_CLIENT: ${{ secrets.AZURE_CLIENT_ID }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: { persist-credentials: false }
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: reviewed-release
-          path: ${{ runner.temp }}/release
-      - uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - run: |
-          test "$(az account show --query user.type -o tsv)" = servicePrincipal
-          test "$(az account show --query user.name -o tsv)" = "$EXPECTED_CLIENT"
-          python3 -m scripts.production_release target
-      - run: |
-          python3 -m scripts.production_release verify-target
-          account=$(az storage account list -g "$KF_GROUP" --query '[].name' -o tsv --only-show-errors)
-          [[ "$account" =~ ^[a-z0-9]{3,24}$ ]]
-          az storage blob list --account-name "$account" --container-name gateway --auth-mode login --num-results 1 --output none --only-show-errors
-  backup:
-    needs: [preview, apply-readiness, publisher-readiness]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 65
-    permissions: { contents: read, actions: read, statuses: read }
-    outputs:
-      evidence: ${{ steps.receipt.outputs.evidence }}
-    env:
-      RELEASE_DIGEST: ${{ needs.preview.outputs.digest }}
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: { persist-credentials: false }
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: reviewed-release
-          path: ${{ runner.temp }}/release
-      - id: receipt
-        run: python3 -m scripts.production_release backup
-  block:
-    needs: [preview, backup]
-    environment: knownfaces-apply
-    runs-on: ubuntu-24.04
-    permissions: { contents: read, actions: read, id-token: write }
-    env:
-      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      KF_GROUP: ${{ secrets.KF_GROUP }}
-      KF_SITE: ${{ secrets.KF_SITE }}
-      KF_LOCATION: ${{ secrets.KF_LOCATION }}
-      KF_PUBLISH_TARGETS: ${{ secrets.KF_PUBLISH_TARGETS }}
-      RELEASE_DIGEST: ${{ needs.preview.outputs.digest }}
-      KF_OPERATOR_CHECK: ${{ needs.backup.outputs.evidence }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: { persist-credentials: false }
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: reviewed-release
-          path: ${{ runner.temp }}/release
-      - run: bash scripts/install-bicep.sh
-      - uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - id: block
-        run: |
-          seal=$(python3 -m scripts.production_release blocked)
-          python3 -m scripts.azure_release block-production --approved "$RUNNER_TEMP/release/blocked.json" --digest "$seal"
-      - if: always() && (steps.block.outcome == 'failure' || steps.block.outcome == 'cancelled')
-        run: python3 -m scripts.production_release close
-  publish:
-    needs: [preview, block, backup]
-    environment: knownfaces-publish
-    runs-on: ubuntu-24.04
-    permissions: { contents: read, actions: read, id-token: write }
-    env:
-      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      KF_GROUP: ${{ secrets.KF_GROUP }}
-      KF_SITE: ${{ secrets.KF_SITE }}
-      KF_LOCATION: ${{ secrets.KF_LOCATION }}
-      KF_PUBLISH_TARGETS: ${{ secrets.KF_PUBLISH_TARGETS }}
-      RELEASE_DIGEST: ${{ needs.preview.outputs.digest }}
-      GH_TOKEN: ${{ github.token }}
-      KF_OPERATOR_CHECK: ${{ needs.backup.outputs.evidence }}
       IDENTITY_RUN: ${{ github.run_id }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -219,60 +85,97 @@ jobs:
         with:
           name: reviewed-release
           path: ${{ runner.temp }}/release
-      - uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
+      - name: Verify owner approval
+        run: python3 -m scripts.production_release approval
+      - run: bash scripts/install-bicep.sh
+      - name: Authenticate apply identity
+        uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/kf-apply
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          client-id: ${{ secrets.KF_APPLY_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - run: |
+      - name: Validate apply identity
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/kf-apply
+          EXPECTED_CLIENT: ${{ secrets.KF_APPLY_CLIENT_ID }}
+        run: |
+          python3 -m scripts.azure_release preflight --validate-write-access --target production-blocked --record "$RUNNER_TEMP/release/apply.json"
+          python3 -m scripts.production_release check-apply
+      - name: Authenticate publish identity
+        uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/kf-publish
+        with:
+          client-id: ${{ secrets.KF_PUBLISH_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Validate publisher identity
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/kf-publish
+          EXPECTED_CLIENT: ${{ secrets.KF_PUBLISH_CLIENT_ID }}
+        run: |
+          test "$(az account show --query user.type -o tsv)" = servicePrincipal
+          test "$(az account show --query user.name -o tsv)" = "$EXPECTED_CLIENT"
+          python3 -m scripts.production_release verify-target
+          account=$(az storage account list -g "$KF_GROUP" --query '[].name' -o tsv --only-show-errors)
+          [[ "$account" =~ ^[a-z0-9]{3,24}$ ]]
+          az storage blob list --account-name "$account" --container-name gateway --auth-mode login --num-results 1 --output none --only-show-errors
+      - name: Wait for workstation backup
+        id: backup
+        run: python3 -m scripts.production_release backup
+      - name: Refresh apply identity
+        uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/kf-apply
+        with:
+          client-id: ${{ secrets.KF_APPLY_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Block ingress
+        id: block
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/kf-apply
+          KF_OPERATOR_CHECK: ${{ steps.backup.outputs.evidence }}
+        run: |
+          seal=$(python3 -m scripts.production_release blocked)
+          python3 -m scripts.azure_release block-production --approved "$RUNNER_TEMP/release/blocked.json" --digest "$seal"
+      - name: Confirm closure after a failed block
+        if: always() && (steps.block.outcome == 'failure' || steps.block.outcome == 'cancelled')
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/kf-apply
+        run: python3 -m scripts.production_release close
+      - name: Refresh publish identity
+        uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/kf-publish
+        with:
+          client-id: ${{ secrets.KF_PUBLISH_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Publish reviewed gateway
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/kf-publish
+          KF_OPERATOR_CHECK: ${{ steps.backup.outputs.evidence }}
+        run: |
           seal=$(python3 -m scripts.production_release blocked)
           python3 -m scripts.publish_gateway --approved "$RUNNER_TEMP/release/blocked.json" --digest "$seal"
-  home:
-    needs: [preview, publish]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 65
-    permissions: { contents: read, actions: read, statuses: read }
-    outputs:
-      evidence: ${{ steps.receipt.outputs.evidence }}
-    env:
-      RELEASE_DIGEST: ${{ needs.preview.outputs.digest }}
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: { persist-credentials: false }
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: reviewed-release
-          path: ${{ runner.temp }}/release
-      - id: receipt
+      - name: Wait for verified home release
+        id: home
         run: python3 -m scripts.production_release home
-  activate:
-    needs: [preview, home]
-    environment: knownfaces-apply
-    runs-on: ubuntu-24.04
-    permissions: { contents: read, actions: read, id-token: write }
-    env:
-      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      KF_GROUP: ${{ secrets.KF_GROUP }}
-      KF_SITE: ${{ secrets.KF_SITE }}
-      KF_LOCATION: ${{ secrets.KF_LOCATION }}
-      KF_PUBLISH_TARGETS: ${{ secrets.KF_PUBLISH_TARGETS }}
-      RELEASE_DIGEST: ${{ needs.preview.outputs.digest }}
-      KF_OPERATOR_CHECK: ${{ needs.home.outputs.evidence }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: { persist-credentials: false }
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - name: Renew apply identity
+        uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/kf-apply
         with:
-          name: reviewed-release
-          path: ${{ runner.temp }}/release
-      - run: bash scripts/install-bicep.sh
-      - uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          client-id: ${{ secrets.KF_APPLY_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: Compare activation to the approved predicates
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/kf-apply
+          KF_OPERATOR_CHECK: ${{ steps.home.outputs.evidence }}
         run: |
           python3 -m scripts.production_release verify-target
           python3 -m scripts.azure_release preview --target production --record "$RUNNER_TEMP/release/active.json"
@@ -283,11 +186,19 @@ jobs:
           path: ${{ runner.temp }}/release/baseline.json
           if-no-files-found: error
           retention-days: 90
-      - id: open
+      - name: Open reviewed ingress
+        id: open
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/kf-apply
+          KF_OPERATOR_CHECK: ${{ steps.home.outputs.evidence }}
         run: |
           seal=$(python3 -m scripts.production_release activation-digest)
           python3 -m scripts.azure_release activate-production --approved "$RUNNER_TEMP/release/active.json" --digest "$seal"
-      - id: verify
+      - name: Verify running gateway and HTTPS routes
+        id: verify
         run: python3 -m scripts.production_release verify-edge
-      - if: always() && (steps.open.outcome == 'failure' || steps.open.outcome == 'cancelled' || (steps.open.outcome == 'success' && steps.verify.outcome != 'success'))
+      - name: Close unverified ingress
+        if: always() && (steps.open.outcome == 'failure' || steps.open.outcome == 'cancelled' || (steps.open.outcome == 'success' && steps.verify.outcome != 'success'))
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/kf-apply
         run: python3 -m scripts.production_release close

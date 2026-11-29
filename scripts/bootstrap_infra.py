@@ -68,6 +68,71 @@ def identities(c):
     return result
 
 
+def repository_subject(repository, api):
+    path = "repos/" + repository
+    repo = api(path)
+    oidc = api(path + "/actions/oidc/customization/sub")
+    if repo["full_name"] != repository or oidc.get("use_default") is not True:
+        raise SystemExit(
+            "Expected the configured repository and its default OIDC format"
+        )
+    if oidc.get("use_immutable_subject") is True:
+        expected = f"repo:{repo['owner']['login']}@{repo['owner']['id']}/{repo['name']}@{repo['id']}"
+    else:
+        expected = "repo:" + repository
+    if oidc.get("sub_claim_prefix") != expected:
+        raise SystemExit("GitHub repository OIDC prefix could not be verified")
+    return expected
+
+
+def verify_federation(c, subject_prefix, *, migrating=False):
+    """Reject an alternate route to either writer, including an extra legacy FIC."""
+    subjects = {}
+    for role in ("preview", "apply", "publish"):
+        credentials = azure(
+            "identity",
+            "federated-credential",
+            "list",
+            "--subscription",
+            c["subscription"],
+            "-g",
+            c["trustGroup"],
+            "--identity-name",
+            c["siteName"] + "-" + role,
+        )
+        prefix = subject_prefix + ":environment:knownfaces-"
+        permitted = {prefix + ("preview" if role == "preview" else "production")}
+        if migrating:
+            permitted.update(
+                {prefix + role, f"repo:{c['repository']}:environment:knownfaces-{role}"}
+            )
+        if len(credentials) != 1:
+            raise SystemExit(f"Expected exactly one federated credential on {role}")
+        fic = credentials[0]
+        if (
+            fic["name"] != "github-environment"
+            or fic.get("subject") not in permitted
+            or fic.get("issuer") != "https://token.actions.githubusercontent.com"
+            or fic.get("audiences") != ["api://AzureADTokenExchange"]
+            or fic.get("claimsMatchingExpression") is not None
+        ):
+            raise SystemExit(f"Unexpected federated trust on {role}")
+        subjects[role] = fic["subject"]
+    return subjects
+
+
+def verified_gate_subject(c):
+    from scripts.production_release import verify_gate
+    from scripts.release_identity_gate import github_api
+
+    owner = github_api("users/" + c["reviewer"])
+    verify_gate(
+        {"GITHUB_REPOSITORY": c["repository"], "KF_OWNER_ID": str(owner["id"])},
+        github_api,
+    )
+    return repository_subject(c["repository"], github_api)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
@@ -78,9 +143,25 @@ def main():
     choice = p.add_mutually_exclusive_group(required=True)
     choice.add_argument("--record", type=Path)
     choice.add_argument("--approved", type=Path)
+    choice.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Check live single-owner trust and gate without writing",
+    )
     p.add_argument("--digest")
     args = p.parse_args()
     c = config(args.config)
+    single_owner = c.get("productionWriterGate", False)
+    if type(single_owner) is not bool:
+        p.error("productionWriterGate must be a JSON boolean")
+    if args.verify_only:
+        if args.stage != "trust" or not single_owner:
+            p.error("--verify-only requires the single-owner trust configuration")
+        verify_federation(c, verified_gate_subject(c))
+        print(
+            "Verified owner gate and exclusive federated subjects for preview and both writers"
+        )
+        return
     commit = run(["git", "rev-parse", "HEAD"]).decode().strip()
     run(["git", "diff", "--quiet", "HEAD", "--", "."])
     sub, group = c["subscription"], c["resourceGroup"]
@@ -130,7 +211,58 @@ def main():
         params = {k: c[k] for k in ("resourceGroup", "trustGroup", "location")}
     elif stage == "trust":
         target = ["group", "--resource-group", c["trustGroup"]]
-        params = dict(repository=c["repository"], prefix=c["siteName"])
+        params = dict(
+            repository=c["repository"],
+            prefix=c["siteName"],
+            productionWriterGate=single_owner,
+        )
+        if single_owner:
+            from scripts.release_identity_gate import github_api
+
+            params["subjectPrefix"] = repository_subject(c["repository"], github_api)
+            before = verify_federation(c, params["subjectPrefix"], migrating=True)
+            subjects = {
+                role: {
+                    "from": subject,
+                    "to": params["subjectPrefix"]
+                    + ":environment:knownfaces-"
+                    + ("preview" if role == "preview" else "production"),
+                }
+                for role, subject in before.items()
+            }
+        else:
+            # A stale operator file must not reinstate writer trust on the old environments.
+            existing = azure(
+                "identity",
+                "list",
+                "--subscription",
+                sub,
+                "-g",
+                c["trustGroup"],
+                "--query",
+                "[].name",
+            )
+            for role in ("apply", "publish"):
+                name = c["siteName"] + "-" + role
+                if name in existing and any(
+                    (f.get("subject") or "").endswith(
+                        ":environment:knownfaces-production"
+                    )
+                    for f in azure(
+                        "identity",
+                        "federated-credential",
+                        "list",
+                        "--subscription",
+                        sub,
+                        "-g",
+                        c["trustGroup"],
+                        "--identity-name",
+                        name,
+                    )
+                ):
+                    raise SystemExit(
+                        "Existing writer uses the production gate; retain productionWriterGate=true"
+                    )
     elif stage == "permissions":
         from scripts.configure_github import check_protections
 
@@ -205,6 +337,19 @@ def main():
             r["type"].lower() for r in json.loads(template.read_bytes())["resources"]
         }
         reviewed = []
+        trust_updates = {}
+        if stage == "trust" and single_owner:
+            parent = f"/subscriptions/{sub}/resourceGroups/{c['trustGroup']}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{c['siteName']}"
+            trust_updates = {
+                (
+                    parent
+                    + "-"
+                    + role
+                    + "/federatedIdentityCredentials/github-environment"
+                ).lower(): change
+                for role, change in subjects.items()
+                if change["from"] != change["to"]
+            }
         for item in changes:
             rid = item["resourceId"].lower()
             if not rid.startswith(f"/subscriptions/{sub.lower()}/"):
@@ -242,7 +387,25 @@ def main():
                 )
             ):
                 raise SystemExit("Unreviewable bootstrap change")
+            if stage == "trust" and single_owner and item["changeType"] != "NoChange":
+                change = trust_updates.pop(rid, None)
+                if (
+                    item["changeType"] != "Modify"
+                    or change is None
+                    or [delta.get("path") for delta in item.get("delta", [])]
+                    != ["properties.subject"]
+                    or any(
+                        item.get(key, {}).get("properties", {}).get("subject")
+                        != change[direction]
+                        for key, direction in (("before", "from"), ("after", "to"))
+                    )
+                ):
+                    raise SystemExit(
+                        "Trust cutover may only update the reviewed existing federated subjects"
+                    )
             reviewed.append(item)
+        if trust_updates:
+            raise SystemExit("Trust preview omitted an expected subject update")
         if not reviewed:
             raise SystemExit("No reviewable bootstrap resources")
         review = dict(
@@ -256,12 +419,17 @@ def main():
             ],
             plan=digest(sorted(reviewed, key=lambda x: x["resourceId"].lower())),
         )
+        if stage == "trust" and single_owner:
+            review["subjects"] = subjects
         review = json.loads(json.dumps(review))
         if args.record:
             args.record.write_text(json.dumps(review, indent=2))
             print("Review digest", digest(review))
         else:
             require_review(review, json.loads(args.approved.read_bytes()), args.digest)
+            if stage == "trust" and single_owner:
+                if verified_gate_subject(c) != params["subjectPrefix"]:
+                    raise SystemExit("GitHub trust changed since preview")
             if stage == "permissions":
                 check_protections(c, environments)
             azure(
@@ -274,6 +442,8 @@ def main():
                 "--query",
                 "properties.provisioningState",
             )
+            if stage == "trust" and single_owner:
+                verify_federation(c, verified_gate_subject(c))
             print("Applied reviewed", stage)
 
 

@@ -24,5 +24,22 @@ async function main() {
       assert.equal((await fetch('http://localhost:8080'+path)).status,404);
     console.log('Verified blocked package startup and digest enforcement');
   } finally { child.kill(); }
+  const prod = spawn('sh', ['-c', command], {env: {
+    ...base, PORT:'8081', WEBSITE_HOSTNAME:'localhost:8081', KF_EDGE_STATE:'production',
+  }});
+  try {
+    let response;
+    for (let attempt = 0; ; attempt++) {
+      try { response = await fetch('http://localhost:8081/mcp'); break; }
+      catch (error) { if (attempt === 40) throw error; await new Promise(r => setTimeout(r,100)); }
+    }
+    // The container has no relay. The allowlisted response still identifies the extracted module.
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('x-knownfaces-gateway-sha256'), base.KF_GATEWAY_SHA);
+    const denied = await fetch('http://localhost:8081/admin');
+    assert.equal(denied.status, 404);
+    assert.equal(denied.headers.get('x-knownfaces-gateway-sha256'), null);
+    console.log('Verified running packaged gateway fingerprint');
+  } finally { prod.kill(); }
 }
 main().catch(() => { console.error('Gateway package check failed'); process.exitCode=1; });

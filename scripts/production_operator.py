@@ -21,7 +21,7 @@ from scripts.production_release import (
     receipt_context,
     target,
 )
-from scripts.release_identity_gate import github_api
+from scripts.release_identity_gate import IDENTITY_STEPS, github_api, steps_succeeded
 
 
 def cmd(args, *, data=None):
@@ -175,7 +175,7 @@ chmod 0600 "$dir/gallery.db"
 KF_BACKUP""")
 
 
-def wait_jobs(repo, bundle, names):
+def wait_steps(repo, bundle, names):
     path = f"repos/{repo}/actions/runs/{bundle['run']}"
     until = time.monotonic() + 3300
     while time.monotonic() < until:
@@ -192,12 +192,7 @@ def wait_jobs(repo, bundle, names):
                 "Expected the active first attempt of the approved production run"
             )
         jobs = github_api(path + "/jobs?filter=latest&per_page=100")["jobs"]
-        selected = [j for j in jobs if j["name"] in names]
-        if any(j["conclusion"] not in (None, "success") for j in selected):
-            raise SystemExit("A required GitHub job failed or was skipped")
-        if sorted(j["name"] for j in selected) == sorted(names) and all(
-            j["conclusion"] == "success" for j in selected
-        ):
+        if steps_succeeded(jobs, names):
             return
         time.sleep(15)
     raise SystemExit("GitHub release stage timed out")
@@ -402,10 +397,10 @@ def private_steps(bundle, seal, cpath, cfg, private, env):
     repo = cfg["repository"]
     release = env["GITHUB_SHA"]
     check_approval(bundle, seal, env, github_api)
-    wait_jobs(
+    wait_steps(
         repo,
         bundle,
-        ["owner", "read-only production preflight (apply)", "publisher-readiness"],
+        IDENTITY_STEPS,
     )
     # A receipt is issued only after each local stage completes successfully.
     stage = "backup"
@@ -455,7 +450,7 @@ def private_steps(bundle, seal, cpath, cfg, private, env):
             fresh["binding"] + " " + fresh["settings_sha"],
         )
         stage = "home"
-        wait_jobs(repo, bundle, ["publish"])
+        wait_steps(repo, bundle, ["Publish reviewed gateway"])
         check_approval(bundle, seal, env, github_api)
         blocked_site(cfg)
         if snapshot(private) != home:

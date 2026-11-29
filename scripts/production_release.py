@@ -232,6 +232,7 @@ def verify_gate(env, api):
     ]
     if (
         len(reviewers) != 1
+        or config.get("can_admins_bypass") is True
         or reviewers[0].get("prevent_self_review") is not False
         or [(r["type"], str(r["reviewer"]["id"])) for r in reviewers[0]["reviewers"]]
         != [("User", env["KF_OWNER_ID"])]
@@ -248,8 +249,10 @@ def verify_gate(env, api):
         raise SystemExit("The owner gate must restrict deployment to main")
 
 
-def verify_edge(site):
+def verify_edge(site, gateway_sha):
     # Never follow redirects, retain photos, or send tokens during a public smoke test.
+    if not re.fullmatch("[0-9a-f]{64}", gateway_sha):
+        raise SystemExit("Invalid approved gateway fingerprint")
     host = site + ".azurewebsites.net"
     photo = "/v1/photo-review/00000000-0000-4000-8000-000000000001"
     for method, path, expected in [
@@ -268,6 +271,14 @@ def verify_edge(site):
                 conn.request(method, path)
                 response = conn.getresponse()
                 if response.status == expected:
+                    if (
+                        expected != 404
+                        and response.getheader("X-KnownFaces-Gateway-SHA256")
+                        != gateway_sha
+                    ):
+                        raise SystemExit(
+                            "Running gateway differs from the approved build"
+                        )
                     if (
                         path.startswith("/.well-known")
                         and json.loads(response.read(65536)).get("resource")
@@ -420,6 +431,10 @@ def main():
             )
             print(f"\nPackage SHA-256 `{bundle['blocked']['package_sha']}`", file=f)
             print(
+                f"\nRunning gateway must report SHA-256 `{bundle['blocked']['gateway_sha']}`",
+                file=f,
+            )
+            print(
                 "\nSanitized Azure what-if\n\n```json\n"
                 + json.dumps(bundle["blocked"], indent=2)
                 + "\n```",
@@ -486,7 +501,11 @@ def main():
     elif args.operation == "close":
         close_site(bundle, env)
     else:
-        verify_edge(site)
+        verify_edge(site, bundle["blocked"]["gateway_sha"])
+        print(
+            "Verified HTTPS routes and running gateway SHA-256",
+            bundle["blocked"]["gateway_sha"],
+        )
 
 
 if __name__ == "__main__":

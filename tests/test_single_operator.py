@@ -165,9 +165,15 @@ def test_publish_requires_both_completed_jobs_on_same_run(inputs):
         status="in_progress",
         run_attempt=1,
     )
+    from scripts.release_identity_gate import DEPLOY_JOB, IDENTITY_STEPS
+
+    steps = [
+        {"name": name, "status": "completed", "conclusion": "success"}
+        for name in IDENTITY_STEPS
+    ]
     jobs = [
-        dict(name=f"read-only production preflight ({identity})", conclusion="success")
-        for identity in ("preview", "apply")
+        dict(name="read-only production preflight (preview)", conclusion="success"),
+        dict(name=DEPLOY_JOB, status="in_progress", steps=steps),
     ]
 
     def api(path):
@@ -186,7 +192,7 @@ def test_publish_requires_both_completed_jobs_on_same_run(inputs):
             check(manifest, env, api)
         run[field] = original
     for result in ("skipped", "failure", None):
-        jobs[1]["conclusion"] = result
+        steps[1]["conclusion"] = result
         with pytest.raises(SystemExit):
             check(manifest, env, api)
     jobs.pop()
@@ -221,67 +227,70 @@ def test_workflow_credentials_and_release_order():
     jobs = workflow["jobs"]
     assert workflow["permissions"] == {}
 
-    def deps(name):
-        needs = jobs[name].get("needs", [])
-        direct = {needs} if isinstance(needs, str) else set(needs)
-        return direct.union(*(deps(job) for job in direct))
-
-    assert {job for job in jobs if "owner" not in deps(job)} == {"preview", "owner"}
-    assert jobs["preview"]["environment"] == "knownfaces-preview"
-    assert not any(k in jobs["preview"] for k in ("strategy", "needs"))
-    assert "github.ref_protected" in jobs["preview"]["if"]
-    assert "refs/heads/main" in jobs["preview"]["if"]
-    assert jobs["owner"]["environment"] == "knownfaces-production"
-    assert jobs["owner"]["permissions"] == {"contents": "read", "actions": "read"}
-    assert jobs["preview"]["permissions"] == {
-        "contents": "read",
-        "actions": "read",
-        "id-token": "write",
-    }
-    expected_env = {
-        "preview": "preview",
-        "apply-readiness": "apply",
-        "publisher-readiness": "publish",
-        "block": "apply",
-        "publish": "publish",
-        "activate": "apply",
-    }
-    for name, job in jobs.items():
-        assert job["runs-on"] == "ubuntu-24.04"
-        if name != "preview":
-            assert (
-                "if" not in job
-            )  # Default success() propagates skipped and failed prerequisites.
-        operations = json.dumps(job["steps"])
+    assert set(jobs) == {"preview", "deploy"}
+    preview, deploy = jobs["preview"], jobs["deploy"]
+    assert preview["environment"] == "knownfaces-preview"
+    assert "needs" not in preview and "strategy" not in preview
+    assert (
+        "github.ref_protected" in preview["if"] and "refs/heads/main" in preview["if"]
+    )
+    assert (
+        deploy["environment"] == "knownfaces-production"
+        and deploy["needs"] == "preview"
+    )
+    assert "if" not in deploy
+    for job in jobs.values():
+        assert (
+            job["runs-on"] == "ubuntu-24.04"
+            and job["permissions"]["id-token"] == "write"
+        )
+        assert (
+            job["permissions"]["contents"] == "read"
+            and job["permissions"]["actions"] == "read"
+        )
         assert all(
-            word not in operations
+            word not in json.dumps(job)
             for word in [
                 "production_operator",
                 "configure_entra",
                 "ssh ",
                 "graph.microsoft",
-                "KF_OPERATOR_WRITE_CLIENT_ID",
             ]
         )
-        if name in expected_env:
-            assert job["environment"] == "knownfaces-" + expected_env[name]
-            logins = [
-                s for s in job["steps"] if s.get("uses", "").startswith("azure/login@")
-            ]
+    assert "KF_APPLY_CLIENT_ID" not in str(
+        preview
+    ) and "KF_PUBLISH_CLIENT_ID" not in str(preview)
+    assert deploy["permissions"]["statuses"] == "read"
+    steps = deploy["steps"]
+    names = [s.get("name") for s in steps]
+    sequence = [
+        "Verify owner approval",
+        "Authenticate apply identity",
+        "Validate apply identity",
+        "Authenticate publish identity",
+        "Validate publisher identity",
+        "Wait for workstation backup",
+        "Block ingress",
+        "Publish reviewed gateway",
+        "Wait for verified home release",
+        "Compare activation to the approved predicates",
+        "Open reviewed ingress",
+        "Verify running gateway and HTTPS routes",
+        "Close unverified ingress",
+    ]
+    assert [n for n in names if n in sequence] == sequence
+    for step in steps:
+        if step.get("uses", "").startswith("azure/login@"):
+            assert steps.index(step) > names.index("Verify owner approval")
+            role = "publish" if "publish identity" in step["name"] else "apply"
             assert (
-                len(logins) == 1
-                and logins[0]["with"]["client-id"] == "${{ secrets.AZURE_CLIENT_ID }}"
+                step["with"]["client-id"]
+                == "${{ secrets.KF_" + role.upper() + "_CLIENT_ID }}"
             )
-        else:
-            assert (
-                "id-token" not in job["permissions"] and "azure/login" not in operations
-            )
-    assert {"apply-readiness", "publisher-readiness"} <= deps("backup")
-    assert "backup" in deps("block") and "block" in deps("publish")
-    assert "publish" in deps("home") and "home" in deps("activate")
-    opening = next(s for s in jobs["activate"]["steps"] if s.get("id") == "open")
-    assert "if" not in opening and "activate-production" in opening["run"]
-    assert jobs["home"]["permissions"]["statuses"] == "read"
+            assert step["env"]["AZURE_CONFIG_DIR"].endswith("/kf-" + role)
+        if "if" in step:
+            assert step["run"].endswith("production_release close")
+    assert "steps.verify.outcome != 'success'" in steps[-1]["if"]
 
 
 def test_only_fresh_owner_success_for_exact_stage_can_unlock(inputs):
@@ -335,7 +344,7 @@ def test_rollout_receipt_requires_verified_home(
 
     for name in (
         "check_approval",
-        "wait_jobs",
+        "wait_steps",
         "module",
         "backup",
         "blocked_site",
@@ -457,3 +466,129 @@ def test_receipt_rejects_private_settings_drift(inputs):
     )
     with pytest.raises(SystemExit):
         release.read_receipt([row], bundle, "backup", "17")
+
+
+@pytest.mark.parametrize("actual", ["approved", "stale", "absent", "duplicate"])
+def test_live_fingerprint_required_even_when_routes_are_correct(monkeypatch, actual):
+    from types import SimpleNamespace
+
+    expected = "a" * 64
+    values = {
+        "approved": expected,
+        "stale": "b" * 64,
+        "absent": None,
+        "duplicate": expected + ", " + expected,
+    }
+
+    class Connection:
+        def __init__(self, host, timeout):
+            self.host = host
+
+        def request(self, method, path):
+            self.path = path
+
+        def getresponse(self):
+            status = 404
+            if self.path.startswith(("/photos", "/.well-known")):
+                status = 200
+            if self.path.startswith(("/mcp", "/v1/photo-review")):
+                status = 401
+            headers = {
+                "X-KnownFaces-Gateway-SHA256": values[actual],
+                "WWW-Authenticate": "Bearer",
+            }
+            return SimpleNamespace(
+                status=status,
+                getheader=headers.get,
+                read=lambda _: json.dumps(
+                    {"resource": "https://" + self.host + "/mcp"}
+                ).encode(),
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(release.http.client, "HTTPSConnection", Connection)
+    if actual == "approved":
+        release.verify_edge("fixture", expected)
+    else:
+        with pytest.raises(SystemExit, match="Running gateway"):
+            release.verify_edge("fixture", expected)
+
+
+def test_cutover_checks_entire_federated_trust(monkeypatch):
+    from scripts import bootstrap_infra as bootstrap
+
+    c = dict(
+        repository="owner/test",
+        siteName="fixture",
+        subscription="test",
+        trustGroup="test-trust",
+    )
+    subject = "repo:owner@17/test@22"
+    prefix = subject + ":environment:knownfaces-"
+
+    def credential(env):
+        return dict(
+            name="github-environment",
+            issuer="https://token.actions.githubusercontent.com",
+            audiences=["api://AzureADTokenExchange"],
+            subject=prefix + env,
+        )
+
+    bindings = {
+        r: [credential("preview" if r == "preview" else "production")]
+        for r in ("preview", "apply", "publish")
+    }
+    monkeypatch.setattr(
+        bootstrap, "azure", lambda *args: bindings[args[-1].removeprefix("fixture-")]
+    )
+    bootstrap.verify_federation(c, subject)
+    for r in ("apply", "publish"):
+        bindings[r].append(credential(r))
+        with pytest.raises(SystemExit):
+            bootstrap.verify_federation(c, subject, migrating=True)
+        bindings[r].pop()
+        bindings[r] = [credential(r)]
+        bootstrap.verify_federation(c, subject, migrating=True)
+        with pytest.raises(SystemExit):
+            bootstrap.verify_federation(c, subject)
+        bindings[r] = [credential("production")]
+    for role in bindings:
+        bindings[role] = [
+            dict(
+                credential(role),
+                subject="repo:owner/test:environment:knownfaces-" + role,
+            )
+        ]
+    assert len(bootstrap.verify_federation(c, subject, migrating=True)) == 3
+    with pytest.raises(SystemExit):
+        bootstrap.verify_federation(c, subject)
+    bindings["preview"] = [credential("production")]
+    with pytest.raises(SystemExit):
+        bootstrap.verify_federation(c, subject)
+
+
+def test_cutover_uses_github_verified_immutable_repository_subject():
+    from scripts.bootstrap_infra import repository_subject
+
+    repo = {
+        "full_name": "owner/test",
+        "name": "test",
+        "id": 22,
+        "owner": {"login": "owner", "id": 17},
+    }
+    config = {
+        "use_default": True,
+        "use_immutable_subject": True,
+        "sub_claim_prefix": "repo:owner@17/test@22",
+    }
+
+    def api(path):
+        return config if path.endswith("/sub") else repo
+
+    assert repository_subject("owner/test", api) == "repo:owner@17/test@22"
+    for wrong in ("repo:owner/test", "repo:owner@17/test@21", None):
+        config["sub_claim_prefix"] = wrong
+        with pytest.raises(SystemExit):
+            repository_subject("owner/test", api)
