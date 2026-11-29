@@ -432,7 +432,9 @@ def inspect_plan(raw, inputs):
                 production_activation(
                     change,
                     inputs.get("settings_sha"),
-                    "synthetic" if inputs["state"] == "rollback" else "production",
+                    inputs["parameters"]["edgeState"]
+                    if inputs["state"] == "rollback"
+                    else "production",
                 )
         inspected, proofs = review_generated_fields(change, kind, inputs)
         if re.search(
@@ -735,6 +737,7 @@ def main():
         choices=[
             "preview",
             "operator-check",
+            "preflight",
             "provision-foundation",
             "provision-blocked",
             "activate-synthetic",
@@ -766,7 +769,9 @@ def main():
     cli.add_argument("--approved", type=Path)
     cli.add_argument("--digest")
     args = cli.parse_args()
-    applying = args.operation not in {"preview", "operator-check"}
+    applying = args.operation not in {"preview", "operator-check", "preflight"}
+    if args.operation == "preflight" and args.target != "production-blocked":
+        cli.error("Read-only identity preflight checks the production-blocked target")
     if applying and not (
         args.approved and args.digest and re.fullmatch("[0-9a-f]{64}", args.digest)
     ):
@@ -829,9 +834,10 @@ def main():
                 )
             )
             return
-        settings_sha = checked_settings(
-            binding, os.environ.get("KF_OPERATOR_CHECK", "")
-        )
+        if args.operation != "preflight":
+            settings_sha = checked_settings(
+                binding, os.environ.get("KF_OPERATOR_CHECK", "")
+            )
     _, package_sha, code_sha = package()
     rollback = state in {"rollback", "rollback-blocked"}
     if bool(args.baseline) != rollback:
@@ -840,20 +846,26 @@ def main():
         )
     if rollback:
         baseline = json.loads(args.baseline.read_bytes())
-        if set(baseline) != {
-            "site",
-            "subscription",
-            "resourceGroup",
-            "packageSha",
-            "gatewaySha",
-            "loaderBase64",
-        } or (
-            baseline["site"] != site
-            or baseline["subscription"] != sub
-            or baseline["resourceGroup"] != group
-            or not all(
-                re.fullmatch("[a-f0-9]{64}", baseline[k])
-                for k in ("packageSha", "gatewaySha")
+        previous_mode = baseline.pop("edgeState", "synthetic")
+        if (
+            previous_mode not in {"synthetic", "production"}
+            or set(baseline)
+            != {
+                "site",
+                "subscription",
+                "resourceGroup",
+                "packageSha",
+                "gatewaySha",
+                "loaderBase64",
+            }
+            or (
+                baseline["site"] != site
+                or baseline["subscription"] != sub
+                or baseline["resourceGroup"] != group
+                or not all(
+                    re.fullmatch("[a-f0-9]{64}", baseline[k])
+                    for k in ("packageSha", "gatewaySha")
+                )
             )
         ):
             cli.error("Rollback baseline mismatch")
@@ -873,7 +885,7 @@ def main():
         if rollback:
             params.update(
                 loaderBase64=baseline["loaderBase64"],
-                edgeState="synthetic" if state == "rollback" else "blocked",
+                edgeState=previous_mode if state == "rollback" else "blocked",
             )
         inputs = {
             "commit": commit,
@@ -883,7 +895,7 @@ def main():
             "template_sha": digest(json.loads(template.read_bytes())),
             "template": json.loads(template.read_bytes()),
         }
-        if production_release:
+        if production_release and args.operation != "preflight":
             inputs["settings_sha"] = settings_sha
         deployment = [
             "-g",
@@ -939,7 +951,16 @@ def main():
         )
         manifest = inspect_plan(raw, inputs)
         if production_release:
-            manifest["previous_settings_sha"] = inputs["settings_sha"]
+            if args.operation == "preflight":
+                account = json.loads(azure("account", "show", "-o", "json"))["user"]
+                if account["type"] != "servicePrincipal" or UUID(
+                    account["name"]
+                ) != UUID(os.environ["EXPECTED_CLIENT"]):
+                    raise SystemExit("Preflight must use its configured OIDC identity")
+                manifest["preflight_identity_sha"] = digest(str(UUID(account["name"])))
+                manifest["preflight_only"] = True
+            else:
+                manifest["previous_settings_sha"] = inputs["settings_sha"]
             manifest["site_revision_binding"] = binding
         seal = digest(manifest)
         if applying:

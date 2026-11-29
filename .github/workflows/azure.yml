@@ -27,7 +27,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   preview:
-    if: vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.operation == 'preview'
+    if: vars.KF_SINGLE_OPERATOR != 'enabled' && vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.operation == 'preview'
     runs-on: ubuntu-24.04
     environment: knownfaces-preview
     permissions:
@@ -59,7 +59,7 @@ jobs:
           if-no-files-found: error
   identity-preflight:
     name: read-only production preflight (${{ matrix.identity }})
-    if: vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.operation == 'verify-identities'
+    if: vars.KF_SINGLE_OPERATOR != 'enabled' && vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.operation == 'verify-identities'
     strategy:
       fail-fast: false
       matrix:
@@ -94,7 +94,7 @@ jobs:
           python3 -m scripts.azure_release preview --target production-blocked
           echo "Authenticated ${{ matrix.identity }} identity passed the read-only production preflight" >> "$GITHUB_STEP_SUMMARY"
   apply:
-    if: vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.operation != 'preview' && inputs.operation != 'verify-identities' && vars.KF_PROTECTED_APPLY == 'verified'
+    if: vars.KF_SINGLE_OPERATOR != 'enabled' && vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.operation != 'preview' && inputs.operation != 'verify-identities' && vars.KF_PROTECTED_APPLY == 'verified'
     runs-on: ubuntu-24.04
     environment: ${{ inputs.operation == 'publish-gateway' && 'knownfaces-publish' || 'knownfaces-apply' }}
     permissions:
@@ -147,7 +147,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -m scripts.publish_gateway --approved "$RUNNER_TEMP/reviewed/review.json" --digest "$APPROVED_DIGEST"
   manual-only:
-    if: vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && inputs.operation != 'preview' && inputs.operation != 'verify-identities' && vars.KF_PROTECTED_APPLY != 'verified'
+    if: vars.KF_SINGLE_OPERATOR != 'enabled' && vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && inputs.operation != 'preview' && inputs.operation != 'verify-identities' && vars.KF_PROTECTED_APPLY != 'verified'
     runs-on: ubuntu-24.04
     steps:
       - run: echo 'CI apply is disabled. Use the independently approved operator procedure.' >&2; exit 1

@@ -83,6 +83,19 @@ def check(manifest, env, api):
         head_sha=sha,
         conclusion="success",
     )
+    # A single release checks its own completed jobs before publication.
+    same_run = (
+        run_id == env.get("GITHUB_RUN_ID")
+        and run.get("path") == ".github/workflows/production.yml"
+    )
+    if same_run:
+        if (
+            env.get("GITHUB_RUN_ATTEMPT") != "1"
+            or run.get("run_attempt") != 1
+            or run.get("status") != "in_progress"
+        ):
+            raise SystemExit("Dispatch a new production release for a new review")
+        expected.update(path=".github/workflows/production.yml", conclusion=None)
     if any(run.get(key) != value for key, value in expected.items()):
         raise SystemExit(
             "Identity run must have succeeded on the exact protected main commit"

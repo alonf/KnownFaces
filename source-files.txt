@@ -3,6 +3,7 @@
 .github/workflows/azure-access.yml
 .github/workflows/azure.yml
 .github/workflows/ci.yml
+.github/workflows/production.yml
 .gitignore
 Dockerfile
 LICENSE
@@ -18,6 +19,8 @@ docs/photo-review.md
 docs/production-deployment.md
 docs/production-photo-release.md
 docs/remote-mcp.md
+docs/single-operator-release.md
+docs/single-operator-settings.md
 gateway/check-package.cjs
 gateway/gateway.cjs
 gateway/gateway.test.cjs
@@ -96,6 +99,8 @@ scripts/configure_github.py
 scripts/fixtures.py
 scripts/install-bicep.sh
 scripts/package_gateway.py
+scripts/production_operator.py
+scripts/production_release.py
 scripts/publish_gateway.py
 scripts/release_identity_gate.py
 scripts/source_review.py
@@ -108,3 +113,4 @@ tests/test_release.py
 tests/test_remote.py
 tests/test_ring.py
 tests/test_service.py
+tests/test_single_operator.py

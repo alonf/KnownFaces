@@ -1,5 +1,7 @@
 # Production photo release
 
+For an existing installation with single-operator mode enabled, follow the [production Actions runbook](single-operator-release.md). The procedures below cover bootstrap, legacy releases and recovery.
+
 Start at the reviewed commit. The installed baseline for this upgrade is `42f75239d0c7db991038ac4d6b51d6967e20c228`. A reviewer must inspect any changed commit before rollout. Record the exact deployed commit, the final hostname and both package hashes in the private change record. Keep operator configuration, Azure output containing values, policies, test media, MFA and access tokens outside Git.
 
 ## Expected changes

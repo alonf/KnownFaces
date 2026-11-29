@@ -30,14 +30,15 @@ def main():
             c["siteName"],
         )
     }
-    if settings.get("KF_EDGE_STATE") != "synthetic":
-        cli.error("Capture the existing MCP-only baseline before releasing")
+    if settings.get("KF_EDGE_STATE") not in {"synthetic", "production"}:
+        cli.error("Capture the active gateway baseline before blocking ingress")
     record = dict(
         site=c["siteName"],
         subscription=c["subscription"],
         resourceGroup=c["resourceGroup"],
         packageSha=settings["KF_PACKAGE_SHA"],
         gatewaySha=settings["KF_GATEWAY_SHA"],
+        edgeState=settings["KF_EDGE_STATE"],
         loaderBase64=settings["KF_PACKAGE_LOADER"],
     )
     with os.fdopen(
