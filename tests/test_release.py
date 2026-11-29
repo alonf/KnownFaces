@@ -11,6 +11,10 @@ from scripts.publish_gateway import publish
 from scripts.release_identity_gate import check as check_identity_gate
 
 GROUP = "/subscriptions/00000000-0000-4000-8000-000000000001/resourceGroups/fixture"
+PUBLISH_TARGETS = {
+    "production": GROUP + "/providers/Microsoft.Web/sites/site",
+    "nonproduction": GROUP + "-test/providers/Microsoft.Web/sites/test-site",
+}
 INPUT = {
     "group_id": GROUP,
     "state": "blocked",
@@ -203,29 +207,38 @@ def test_production_activation_requires_exact_blocked_package():
 
 
 @pytest.mark.parametrize(
-    "state,relay", [("production-blocked", False), ("blocked", True)]
+    "state,relay,production",
+    [
+        ("production-blocked", False, True),
+        ("blocked", True, False),
+        ("blocked", True, True),
+    ],
 )
 def test_publisher_accepts_exact_preview_parameters(
-    monkeypatch, tmp_path, state, relay
+    monkeypatch, tmp_path, state, relay, production
 ):
     import sys
     from scripts import publish_gateway as publisher
     from scripts.azure_release import release_parameters
 
     sub = "00000000-0000-4000-8000-000000000001"
+    group, site = ("fixture", "site") if production else ("fixture-test", "test-site")
     for key, value in dict(
         AZURE_SUBSCRIPTION_ID=sub,
-        KF_GROUP="fixture",
-        KF_SITE="site",
+        KF_GROUP=group,
+        KF_SITE=site,
         KF_LOCATION="eastus",
+        KF_PUBLISH_TARGETS=json.dumps(PUBLISH_TARGETS),
+        GITHUB_REPOSITORY="owner/repo",
+        IDENTITY_RUN="123",
     ).items():
         monkeypatch.setenv(key, value)
-    params = release_parameters(state, "site", "eastus", "a" * 64, "b" * 64)
+    params = release_parameters(state, site, "eastus", "a" * 64, "b" * 64)
     assert ("attachRelay" in params) is relay
     plan = dict(
         commit="c" * 40,
         state=state,
-        target_sha=digest([f"/subscriptions/{sub}/resourceGroups/fixture", params]),
+        target_sha=digest([f"/subscriptions/{sub}/resourceGroups/{group}", params]),
     )
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(plan))
@@ -236,6 +249,33 @@ def test_publisher_accepts_exact_preview_parameters(
     monkeypatch.setattr(publisher, "run", lambda args: plan["commit"].encode())
     reached = []
     monkeypatch.setattr(publisher, "publish", lambda *args: reached.append(args[0]))
+
+    def github(path):
+        assert production and state == "production-blocked"
+        if path.endswith("/123"):
+            return dict(
+                event="workflow_dispatch",
+                path=".github/workflows/azure.yml",
+                head_branch="main",
+                head_sha=plan["commit"],
+                conclusion="success",
+            )
+        return {
+            "jobs": [
+                {
+                    "name": f"read-only production preflight ({role})",
+                    "conclusion": "success",
+                }
+                for role in ("preview", "apply")
+            ]
+        }
+
+    monkeypatch.setattr(publisher, "github_api", github)
+    if production and state == "blocked":
+        with pytest.raises(SystemExit, match="configured publisher target"):
+            publisher.main()
+        assert not reached
+        return
     publisher.main()
     assert reached == [plan]
     monkeypatch.setenv("KF_SITE", "different")
@@ -291,6 +331,10 @@ def test_identity_preflight_only_calls_public_gets(monkeypatch):
     "state,case,denial",
     [
         ("blocked", "no-run", None),
+        ("blocked", "legacy-production", "configured publisher target"),
+        ("blocked", "unknown", "outside"),
+        ("blocked", "unconfigured", "Configure"),
+        ("blocked", "shared-group", "separate resource group"),
         ("production-blocked", "success", None),
         ("production-blocked", "no-run", "identity_run"),
         ("production-blocked", "missing-preview", "preview"),
@@ -300,7 +344,7 @@ def test_identity_preflight_only_calls_public_gets(monkeypatch):
         ("production-blocked", "tampered-state", "digest"),
     ],
 )
-def test_publish_identity_gate_uses_reviewed_state(state, case, denial):
+def test_publish_identity_gate_uses_protected_target(state, case, denial):
     sha = "1" * 40
     manifest = {"state": state, "commit": sha}
     env = dict(
@@ -309,7 +353,28 @@ def test_publish_identity_gate_uses_reviewed_state(state, case, denial):
         GITHUB_REPOSITORY="owner/repo",
         APPROVED_DIGEST=digest(manifest),
         IDENTITY_RUN="" if case == "no-run" else "123",
+        AZURE_SUBSCRIPTION_ID=GROUP.split("/")[2],
+        KF_GROUP="FIXTURE",
+        KF_SITE="SITE",
+        KF_PUBLISH_TARGETS=json.dumps(PUBLISH_TARGETS),
     )
+    if case == "no-run" and state == "blocked":
+        env.update(KF_GROUP="fixture-test", KF_SITE="test-site")
+    elif case == "unknown":
+        env.update(KF_SITE="unlisted")
+    elif case == "unconfigured":
+        del env["KF_PUBLISH_TARGETS"]
+    elif case == "shared-group":
+        env.update(
+            KF_SITE="second-site",
+            KF_PUBLISH_TARGETS=json.dumps(
+                PUBLISH_TARGETS
+                | {
+                    "nonproduction": GROUP
+                    + "/providers/Microsoft.Web/sites/second-site"
+                }
+            ),
+        )
     if case == "tampered-state":
         manifest["state"] = "blocked"
 

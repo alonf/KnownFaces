@@ -108,6 +108,7 @@ jobs:
       KF_LOCATION: ${{ secrets.KF_LOCATION }}
       KF_OPERATOR_CHECK: ${{ vars.KF_OPERATOR_CHECK }}
       OPERATION: ${{ inputs.operation }}
+      KF_PUBLISH_TARGETS: ${{ secrets.KF_PUBLISH_TARGETS }}
       REVIEW_RUN: ${{ inputs.reviewed_run }}
       IDENTITY_RUN: ${{ inputs.identity_run }}
       APPROVED_DIGEST: ${{ inputs.approved_digest }}
@@ -142,6 +143,8 @@ jobs:
       - if: inputs.operation != 'publish-gateway'
         run: python3 -m scripts.azure_release "$OPERATION" --approved "$RUNNER_TEMP/reviewed/review.json" --digest "$APPROVED_DIGEST"
       - if: inputs.operation == 'publish-gateway'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 -m scripts.publish_gateway --approved "$RUNNER_TEMP/reviewed/review.json" --digest "$APPROVED_DIGEST"
   manual-only:
     if: vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && inputs.operation != 'preview' && inputs.operation != 'verify-identities' && vars.KF_PROTECTED_APPLY != 'verified'

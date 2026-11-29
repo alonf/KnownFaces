@@ -16,6 +16,7 @@ from scripts.azure_release import (
     run,
 )
 from scripts.package_gateway import package
+from scripts.release_identity_gate import check, github_api
 
 
 def publish(manifest, approved, azure, group, site, directory):
@@ -107,6 +108,17 @@ def main():
         != manifest["target_sha"]
     ):
         cli.error("Operator environment differs from the approved deployment target")
+
+    check(
+        manifest,
+        dict(
+            os.environ,
+            OPERATION="publish-gateway",
+            GITHUB_SHA=manifest["commit"],
+            APPROVED_DIGEST=args.digest,
+        ),
+        github_api,
+    )
 
     def azure(*command):
         return run(
