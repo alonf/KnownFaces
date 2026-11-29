@@ -15,19 +15,29 @@ function headersFor(message, allowed) {
     !hop.has(key) && (allowed.has(key) || key.startsWith('mcp-'))));
 }
 
-function gateway(host, active, connect = http.request) {
+const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const browserPath = new RegExp('^(?:/photos(?:/(?:auth|config|'+uuid+'))?|/static/(?:app\\.js|review-auth\\.js|msal-browser\\.min\\.js|style\\.css)|/v1/photo-review/'+uuid+'(?:/preview)?)$');
+function gateway(host, active, connect = http.request, reviewEnabled = false) {
   return http.createServer((req, res) => {
     res.setHeader('cache-control', 'no-store');
-    if (!active || !host || req.headers.host !== host || !methods.get(req.url)?.has(req.method)) {
+    const browser = reviewEnabled && req.method === 'GET' && browserPath.test(req.url);
+    if (browser) {
+      res.setHeader('referrer-policy','no-referrer');
+      res.setHeader('x-content-type-options','nosniff');
+      res.setHeader('x-frame-options','DENY');
+    }
+    if (!active || !host || req.headers.host !== host || (!browser && !methods.get(req.url)?.has(req.method))) {
       res.writeHead(404).end();
       return;
     }
     // Use a DNS name so App Service can select the Hybrid Connection. No input selects the target.
     const upstream = connect({
       hostname: 'knownfaces-mcp.invalid', port: 8094, method: req.method, path: req.url,
-      headers: { ...headersFor(req, requestHeaders), host }, agent: false,
+      headers: { ...(browser ? (req.url.startsWith("/v1/photo-review/") && req.headers.authorization ? {authorization:req.headers.authorization} : {}) : headersFor(req, requestHeaders)), host }, agent: false,
     }, reply => {
-      res.writeHead(reply.statusCode, headersFor(reply, responseHeaders));
+      const headers = browser ? Object.fromEntries(['content-type','content-security-policy','www-authenticate']
+        .filter(k => reply.headers[k]).map(k => [k,reply.headers[k]])) : headersFor(reply, responseHeaders);
+      res.writeHead(reply.statusCode, headers);
       res.flushHeaders();
       reply.on('error', () => res.destroy());
       reply.pipe(res);
@@ -46,6 +56,6 @@ function gateway(host, active, connect = http.request) {
 
 module.exports = { gateway };
 if (require.main === module) {
-  gateway(process.env.WEBSITE_HOSTNAME, process.env.KF_EDGE_STATE === 'synthetic')
+  gateway(process.env.WEBSITE_HOSTNAME, ['synthetic','production'].includes(process.env.KF_EDGE_STATE), http.request, process.env.KF_EDGE_STATE === 'production')
     .listen(Number(process.env.PORT || 8080), '0.0.0.0');
 }

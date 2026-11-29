@@ -4,7 +4,8 @@ services:
     image: ${KF_IMAGE:?run install.sh}
     restart: unless-stopped
     ports: ["127.0.0.1:8093:8093"]
-    volumes: ["gallery:/data"]
+    environment: {KF_REVIEW_POLICY: /review/policy.json}
+    volumes: ["gallery:/data", "/etc/knownfaces/review:/review:ro"]
     networks: [local]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8093/health',timeout=3)"]

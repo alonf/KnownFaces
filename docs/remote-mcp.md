@@ -26,7 +26,7 @@ After approval, set `KF_REMOTE_POLICY_FILE` to the private file's absolute path 
 
 ```sh
 docker compose -p mcp-pilot build knownfaces
-docker compose -p mcp-pilot run -d --no-deps -e KF_WEBHOOK= -e KF_WEBHOOK_SECRET= -p 127.0.0.1:18093:8093 knownfaces
+docker compose -p mcp-pilot -f compose.yaml -f deploy/remote.compose.yaml run -d --no-deps -e KF_WEBHOOK= -e KF_WEBHOOK_SECRET= -p 127.0.0.1:18093:8093 knownfaces
 docker compose -p mcp-pilot -f compose.yaml -f deploy/remote.compose.yaml --profile remote-mcp up -d --build --no-deps remote-mcp
 ```
 

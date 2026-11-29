@@ -6,12 +6,15 @@ on:
         type: choice
         required: true
         default: preview
-        options: [preview, provision-foundation, provision-blocked, publish-gateway, activate-synthetic]
+        options: [preview, verify-identities, provision-foundation, provision-blocked, publish-gateway, activate-synthetic, block-production, activate-production]
       preview_target:
         description: Target state for a preview
         type: choice
         default: blocked
-        options: [foundation, blocked, synthetic]
+        options: [foundation, blocked, synthetic, production-blocked, production]
+      identity_run:
+        description: Successful verify-identities run at the same protected production commit
+        type: string
       reviewed_run:
         description: Prior successful preview run ID for apply
         type: string
@@ -35,6 +38,7 @@ jobs:
       KF_GROUP: ${{ secrets.KF_GROUP }}
       KF_SITE: ${{ secrets.KF_SITE }}
       KF_LOCATION: ${{ secrets.KF_LOCATION }}
+      KF_OPERATOR_CHECK: ${{ vars.KF_OPERATOR_CHECK }}
       TARGET: ${{ inputs.preview_target }}
       AZURE_CORE_OUTPUT: none
     steps:
@@ -53,8 +57,44 @@ jobs:
           path: ${{ runner.temp }}/review.json
           retention-days: 3
           if-no-files-found: error
+  identity-preflight:
+    name: read-only production preflight (${{ matrix.identity }})
+    if: vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.operation == 'verify-identities'
+    strategy:
+      fail-fast: false
+      matrix:
+        identity: [preview, apply]
+    runs-on: ubuntu-24.04
+    environment: knownfaces-${{ matrix.identity }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      KF_EXPECTED_CLIENT: ${{ secrets.AZURE_CLIENT_ID }}
+      KF_GROUP: ${{ secrets.KF_GROUP }}
+      KF_SITE: ${{ secrets.KF_SITE }}
+      KF_LOCATION: ${{ secrets.KF_LOCATION }}
+      KF_OPERATOR_CHECK: ${{ vars.KF_OPERATOR_CHECK }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: { persist-credentials: false }
+      - run: bash scripts/install-bicep.sh
+      - uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
+        with:
+          client-id: ${{ env.KF_EXPECTED_CLIENT }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+      - name: Verify authenticated release identity and production what-if
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(az account show --query user.type -o tsv)" = servicePrincipal
+          test "$(az account show --query user.name -o tsv)" = "$KF_EXPECTED_CLIENT"
+          python3 -m scripts.azure_release preview --target production-blocked
+          echo "Authenticated ${{ matrix.identity }} identity passed the read-only production preflight" >> "$GITHUB_STEP_SUMMARY"
   apply:
-    if: vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.operation != 'preview' && vars.KF_PROTECTED_APPLY == 'verified'
+    if: vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.operation != 'preview' && inputs.operation != 'verify-identities' && vars.KF_PROTECTED_APPLY == 'verified'
     runs-on: ubuntu-24.04
     environment: ${{ inputs.operation == 'publish-gateway' && 'knownfaces-publish' || 'knownfaces-apply' }}
     permissions:
@@ -66,8 +106,11 @@ jobs:
       KF_GROUP: ${{ secrets.KF_GROUP }}
       KF_SITE: ${{ secrets.KF_SITE }}
       KF_LOCATION: ${{ secrets.KF_LOCATION }}
+      KF_OPERATOR_CHECK: ${{ vars.KF_OPERATOR_CHECK }}
       OPERATION: ${{ inputs.operation }}
+      KF_PUBLISH_TARGETS: ${{ secrets.KF_PUBLISH_TARGETS }}
       REVIEW_RUN: ${{ inputs.reviewed_run }}
+      IDENTITY_RUN: ${{ inputs.identity_run }}
       APPROVED_DIGEST: ${{ inputs.approved_digest }}
       REVIEWER_ID: ${{ vars.KF_REVIEWER_ID }}
       APPLY_ENVIRONMENT: ${{ inputs.operation == 'publish-gateway' && 'knownfaces-publish' || 'knownfaces-apply' }}
@@ -90,6 +133,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REVIEW_RUN" |
             jq -e --arg sha "$GITHUB_SHA" '.event=="workflow_dispatch" and .path==".github/workflows/azure.yml" and .head_branch=="main" and .head_sha==$sha and .conclusion=="success"' >/dev/null
           gh run download "$REVIEW_RUN" -n reviewed-plan -D "$RUNNER_TEMP/reviewed"
+          python3 -m scripts.release_identity_gate "$RUNNER_TEMP/reviewed/review.json"
       - run: bash scripts/install-bicep.sh
       - uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
         with:
@@ -99,9 +143,11 @@ jobs:
       - if: inputs.operation != 'publish-gateway'
         run: python3 -m scripts.azure_release "$OPERATION" --approved "$RUNNER_TEMP/reviewed/review.json" --digest "$APPROVED_DIGEST"
       - if: inputs.operation == 'publish-gateway'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 -m scripts.publish_gateway --approved "$RUNNER_TEMP/reviewed/review.json" --digest "$APPROVED_DIGEST"
   manual-only:
-    if: vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && inputs.operation != 'preview' && vars.KF_PROTECTED_APPLY != 'verified'
+    if: vars.KF_AZURE_ENABLED == 'true' && github.ref == 'refs/heads/main' && inputs.operation != 'preview' && inputs.operation != 'verify-identities' && vars.KF_PROTECTED_APPLY != 'verified'
     runs-on: ubuntu-24.04
     steps:
       - run: echo 'CI apply is disabled. Use the independently approved operator procedure.' >&2; exit 1

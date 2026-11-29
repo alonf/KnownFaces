@@ -63,10 +63,12 @@ gh workflow run azure.yml --ref main -f operation=provision-foundation -f review
 2. **Resource access** uses the same bootstrap preview and apply commands with `$stage = 'resource-access'` after the site and Hybrid Connection exist. The access administrator creates the Send-only and Listen-only rules here. This gives the home operator access to the Listen key, the deploy identity access to the Send key and package bytes, the site identity package read access, and the publisher access to write the package. Bindings are scoped to the specific rule or container. Allow time for RBAC propagation.
    Organizations with delegated access-administration OIDC identities can also run this stage entirely in GitHub Actions. Set `accessWorkflowClients` in the private operator config to an object containing separate `preview` and `apply` client IDs before running `configure_github`. Their federated subjects are the `knownfaces-access-preview` and `knownfaces-access-apply` environments. Both require read access to the three release identities and the site plus deployment what-if. The apply identity additionally needs deployment write, authorization-rule write on the dedicated Hybrid Connection and delegated role-assignment rights at the specific container and rule scopes. The `azure-access.yml` workflow takes `operation=preview`, then `operation=apply` with the separate reviewed run and digest. If your organization has no such delegated identities, use the same resource-access Bicep from the privileged bootstrap session. Application deploy and publisher identities receive no RBAC administration rights.
 3. **Blocked binding** uses `operation=preview, preview_target=blocked`, then `operation=provision-blocked` with that preview's run ID and digest. ARM resolves the Send key for the gateway. Keep ingress blocked throughout publication.
-4. **Publish the gateway** using the same reviewed blocked plan, `operation=publish-gateway`, its `reviewed_run` and `approved_digest`. The separate publication environment authorizes only the content-addressed ZIP. The job verifies its bytes and rechecks the site's restrictions.
+4. **Publish the gateway** using the same reviewed blocked plan, `operation=publish-gateway`, its `reviewed_run` and `approved_digest`. This legacy blocked plan is valid only for an explicitly configured nonproduction publisher target in its own resource group. For production, use the production-blocked preview and both identity checks in the [production photo release runbook](production-photo-release.md). The separate publication environment authorizes only the content-addressed ZIP. The job verifies its bytes and rechecks the site's restrictions.
 5. **Activate** only after home installation and listener setup. Use `operation=preview, preview_target=synthetic`, then `operation=activate-synthetic` with that new review. Activation verifies the deployed identity, Relay routing and rights, and package bytes. Only the public-network switch, main-site default rule and gateway mode should change. SCM stays closed.
 
 ## Configure the private Entra client
+
+The registration script binds both the public HTTPS MCP URL and the `api://` scope prefix to the same v2 API. ChatGPT sends the former in its OAuth `resource` parameter and the latter in its read scope. If Entra returns `AADSTS9010010`, verify that the exact public MCP URL, including `/mcp`, is in the API registration's `identifierUris`. The client registration must also contain the exact callback displayed for this connector. If the tenant rejects the HTTPS identifier, resolve the hostname binding before retrying.
 
 The API and client can be created before a connector exists. Omit the optional redirect on the first run, then rerun with the exact callback displayed by ChatGPT. This preserves the client secret. Run the script as the tenant operator authorized to configure the two dedicated registrations and grant consent to the single approved user.
 
@@ -74,7 +76,7 @@ The API and client can be created before a connector exists. Omit the optional r
 python -m scripts.configure_entra --config $cfg --private-dir "$private\connector" --apply
 ```
 
-The script configures a v2 API, registers the three delegated scopes, grants read to one user, and writes `policy.json` and `connector.json` locally. Use a private user-only directory. The client secret is used only in ChatGPT. For a new gallery, start with empty subjects, enroll the synthetic visitor locally, then add its alias through the reviewed policy installation below. Keep the private policy and connector credential on the home side.
+The script configures a v2 API, registers the delegated tool scopes, grants read to one user, and writes `policy.json` and `connector.json` locally. Use a private user-only directory. The client secret is used only in ChatGPT. For a new gallery, start with empty subjects, enroll the synthetic visitor locally, then add its alias through the reviewed policy installation below. Keep the private policy and connector credential on the home side.
 
 ## Run one host script
 
@@ -94,7 +96,7 @@ Install builds both images before replacing containers, mounts the named `knownf
 & $hostScript @guest -Action Policy -Release $sha -PolicyPath "$private\connector\policy.json" -Apply
 ```
 
-The policy action accepts only camera and subject mapping changes and reloads the dedicated MCP container.
+The policy action can update visit mappings and the optional private photo-review settings, then reloads the dedicated MCP container. The agent authorizes each source through its own connector. [Photo upload, permissions and alert delivery](photo-review.md)
 
 ```powershell
 $settings = Get-Content $cfg -Raw | ConvertFrom-Json

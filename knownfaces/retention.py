@@ -5,7 +5,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 
-def maintain(path, *, forget=None, apply=False, now=None):
+def maintain(path, *, forget=None, apply=False, now=None, ring_snapshot=None):
     if not path.is_file():
         raise ValueError("Gallery does not exist")
     now = now or datetime.now(UTC)
@@ -19,6 +19,20 @@ def maintain(path, *, forget=None, apply=False, now=None):
         db.execute("PRAGMA temp_store=MEMORY")
         db.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
         try:
+            if ring_snapshot:
+                count = db.execute(
+                    "SELECT count(*) FROM ring_photos WHERE id=?", (str(ring_snapshot),)
+                ).fetchone()[0]
+                if apply:
+                    db.execute(
+                        "DELETE FROM ring_photos WHERE id=?", (str(ring_snapshot),)
+                    )
+                    db.commit()
+                    if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                        raise RuntimeError(
+                            "Deletion committed; checkpoint the WAL after active readers finish."
+                        )
+                return {"ring_snapshots": count, "applied": apply}
             db.execute("CREATE TEMP TABLE expired(id TEXT PRIMARY KEY)")
             if forget:
                 if (
@@ -71,6 +85,22 @@ def maintain(path, *, forget=None, apply=False, now=None):
             if not forget and "remote_audit" in tables:
                 counts["audit"] = count("remote_audit WHERE at<?", (cutoff(30),))
                 counts["edit_receipts"] = count("remote_edits WHERE at<?", (cutoff(2),))
+            if "ring_photos" in tables:
+                if forget:
+                    where = """id IN (
+                            SELECT p.id FROM ring_photos p,json_each(p.observations) o
+                            WHERE json_extract(o.value,'$.modelMatch.personId')=? OR
+                            json_extract(o.value,'$.faceId') IN (SELECT face FROM ring_refs WHERE person=?)
+                            UNION SELECT p.id FROM ring_photos p,json_each(p.face_results) f
+                            WHERE json_extract(f.value,'$.modelMatch.personId')=?
+                            UNION SELECT snapshot FROM ring_sightings WHERE person=?)"""
+                    bind = (str(forget),) * 4
+                else:
+                    where = "expires<=?"
+                    bind = (cutoff(0),)
+                counts["ring_snapshots"] = count("ring_photos WHERE " + where, bind)
+                if apply:
+                    db.execute("DELETE FROM ring_photos WHERE " + where, bind)
             if apply:
                 db.execute(
                     "CREATE TEMP TABLE affected AS SELECT DISTINCT person_id FROM samples WHERE snapshot_id IN (SELECT id FROM expired)"

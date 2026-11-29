@@ -5,6 +5,7 @@ import json
 from datetime import UTC, datetime, timedelta
 
 from .store import Store, label, one, timestamp
+from .photo_store import owner_id
 
 REMOTE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS remote_audit(
@@ -37,6 +38,20 @@ class RemoteStore(Store):
     def audit(self, actor, tool, outcome):
         with self.connection(write=True) as db:
             self.audit_in(db, actor, tool, outcome)
+
+    def admit_photo(self, actor):
+        cutoff = (datetime.now(UTC) - timedelta(minutes=1)).isoformat(
+            timespec="microseconds"
+        )
+        with self.connection(write=True) as db:
+            count = db.execute(
+                "SELECT count(*) FROM remote_audit WHERE actor=? AND tool IN ('photo_request','ring_request') AND at>?",
+                (actor, cutoff),
+            ).fetchone()[0]
+            if count >= 30:
+                return False
+            self.audit_in(db, actor, "photo_request", "accepted")
+            return True
 
     @staticmethod
     def audit_in(db, actor, tool, outcome):
@@ -84,7 +99,15 @@ class RemoteStore(Store):
         }
 
     def history(self, subject, start, end, limit):
-        if subject not in self.policy.subjects:
+        person = self.policy.subjects.get(subject)
+        if not person and self.policy.photo_review:
+            with self.connection() as db:
+                if db.execute(
+                    "SELECT 1 FROM ring_refs WHERE person=? AND owner=?",
+                    (subject, owner_id(self.policy)),
+                ).fetchone():
+                    person = subject
+        if not person:
             raise ValueError("Subject unavailable")
         lo, hi = timestamp(start), timestamp(end)
         span = datetime.fromisoformat(hi) - datetime.fromisoformat(lo)
@@ -99,9 +122,26 @@ class RemoteStore(Store):
                     """SELECT s.camera_id,s.captured_at FROM samples f JOIN snapshots s ON s.id=f.snapshot_id
                 WHERE f.person_id=? AND s.captured_at>=? AND s.captured_at<?
                 AND s.camera_id IN (SELECT key FROM json_each(?)) ORDER BY s.captured_at,s.id LIMIT 1001""",
-                    (str(self.policy.subjects[subject]), lo, hi, json.dumps(cameras)),
+                    (str(person), lo, hi, json.dumps(cameras)),
                 )
             )
+            if self.policy.photo_review:
+                rows.extend(
+                    db.execute(
+                        """SELECT p.camera,p.captured FROM ring_sightings s JOIN ring_photos p ON p.id=s.snapshot
+                    WHERE s.person=? AND p.owner=? AND p.location=p.owner AND p.expires>? AND p.captured>=? AND p.captured<?
+                    AND p.camera IN (SELECT key FROM json_each(?)) ORDER BY p.captured,p.id LIMIT 1001""",
+                        (
+                            str(person),
+                            owner_id(self.policy),
+                            timestamp(),
+                            lo,
+                            hi,
+                            json.dumps(cameras),
+                        ),
+                    )
+                )
+                rows.sort(key=lambda row: (row[1], row[0]))
         if len(rows) > 1000:
             raise ValueError("Narrow the time window")
         groups = []

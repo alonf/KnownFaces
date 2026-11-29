@@ -12,6 +12,9 @@
 !knownfaces/remote_policy.py
 !knownfaces/remote_store.py
 !knownfaces/remote.py
+!knownfaces/photo_alert.py
+!knownfaces/photo_store.py
+!knownfaces/photo_tools.py
 !knownfaces/retention.py
 !knownfaces/store.py
 !knownfaces/vision.py
@@ -19,3 +22,7 @@
 !knownfaces/static/app.js
 !knownfaces/static/index.html
 !knownfaces/static/style.css
+!browser
+!browser/package*.json
+!knownfaces/browser.py
+!knownfaces/static/review-auth.js

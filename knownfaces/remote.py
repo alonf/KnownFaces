@@ -19,6 +19,7 @@ from .remote_oauth import EntraVerifier
 from .remote_policy import RemotePolicy
 from .remote_store import RemoteStore
 from .vision import Vision
+from . import browser, photo_tools
 
 SCOPES = {
     "visit_history": "knownfaces.read",
@@ -30,8 +31,14 @@ METADATA = "/.well-known/oauth-protected-resource"
 
 
 def build_remote(policy, store, verifier):
+    scopes = dict(SCOPES)
+    if policy.photo_review:
+        scopes.update(photo_tools.SCOPES)
+
     def challenge(scope, error=None):
-        value = f'Bearer resource_metadata="{policy.discovery_url}", scope="{policy.scope_uri(scope)}"'
+        value = f'Bearer resource_metadata="{policy.discovery_url}"'
+        if scope:
+            value += f', scope="{policy.scope_uri(scope)}"'
         return value + (f', error="{error}"' if error else "")
 
     async def authorize(ctx, call_next):
@@ -44,7 +51,7 @@ def build_remote(policy, store, verifier):
             return await call_next(ctx)
         principal = ctx.request.state.principal
         name = (ctx.params or {}).get("name")
-        required = SCOPES.get(name) if isinstance(name, str) else None
+        required = scopes.get(name) if isinstance(name, str) else None
         if required not in policy.enabled_scopes or required not in principal.scopes:
             store.audit(principal.actor, name if required else "unknown_tool", "denied")
             meta = {}
@@ -56,6 +63,13 @@ def build_remote(policy, store, verifier):
                 is_error=True,
                 content=[types.TextContent(type="text", text="Permission denied")],
                 _meta=meta,
+            )
+        if name in photo_tools.SCOPES and not await run_in_threadpool(
+            store.admit_photo, principal.actor
+        ):
+            return types.CallToolResult(
+                is_error=True,
+                content=[types.TextContent(type="text", text="Request limit reached")],
             )
         try:
             result = await call_next(ctx)
@@ -74,21 +88,26 @@ def build_remote(policy, store, verifier):
     mcp = MCPServer(
         "KnownFaces MCP",
         version="1",
+        instructions=photo_tools.AGENT_INSTRUCTIONS if policy.photo_review else None,
         middleware=[authorize],
         subscriptions=False,
     )
 
     def tool(name):
-        scope = SCOPES[name]
+        scope = scopes[name]
         return mcp.tool(
             name=name,
             meta={
                 "securitySchemes": [
-                    {"type": "oauth2", "scopes": [policy.scope_uri(scope)]}
+                    {
+                        "type": "oauth2",
+                        "scopes": [policy.scope_uri(scope)],
+                    }
                 ]
             },
             annotations=types.ToolAnnotations(
-                read_only_hint=scope != "knownfaces.manage",
+                read_only_hint=scope == "knownfaces.read"
+                or name == "identify_approved_snapshot",
                 open_world_hint=False,
                 idempotent_hint=True,
             ),
@@ -132,11 +151,18 @@ def build_remote(policy, store, verifier):
             reference,
         )
 
+    if policy.photo_review:
+        photos = photo_tools.register(tool, store, policy)
+    web = bool(policy.photo_review and policy.photo_review.network == "internet")
     host = urlsplit(policy.resource).netloc
     transport = mcp.streamable_http_app(
         json_response=True,
         stateless_http=True,
-        max_request_body_size=32768,
+        max_request_body_size=(
+            photo_tools.MAX_BASE64 + 32768
+            if policy.photo_review and "intake" in policy.photo_review.permissions
+            else 32768
+        ),
         transport_security=TransportSecuritySettings(
             allowed_hosts=[host], allowed_origins=[f"https://{host}"]
         ),
@@ -148,6 +174,9 @@ def build_remote(policy, store, verifier):
             yield
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    if web:
+        browser.register(app, policy, photos, verifier, store.audit)
 
     @app.get(METADATA)
     @app.get(METADATA + "/mcp")
@@ -164,10 +193,12 @@ def build_remote(policy, store, verifier):
     @app.middleware("http")
     async def protect(request: Request, call_next):
         path = request.scope["path"]
+        is_browser = web and browser.ROUTE.fullmatch(path) is not None
+        if is_browser and (request.method != "GET" or request.scope["query_string"]):
+            return JSONResponse({"error": "not_found"}, 404)
         if (
-            path not in {"/mcp", METADATA, METADATA + "/mcp"}
-            or request.scope["raw_path"] != path.encode()
-        ):
+            not is_browser and path not in {"/mcp", METADATA, METADATA + "/mcp"}
+        ) or request.scope["raw_path"] != path.encode():
             return JSONResponse({"error": "not_found"}, 404)
         if request.headers.get("host") != host:
             return JSONResponse({"error": "invalid_host"}, 421)
@@ -186,7 +217,12 @@ def build_remote(policy, store, verifier):
                     401,
                     headers={
                         "WWW-Authenticate": challenge(
-                            "knownfaces.read", "invalid_token"
+                            (
+                                "knownfaces.read"
+                                if policy.read_enabled
+                                else next(iter(sorted(policy.enabled_scopes)), None)
+                            ),
+                            "invalid_token",
                         ),
                         "Cache-Control": "no-store",
                     },
@@ -194,7 +230,7 @@ def build_remote(policy, store, verifier):
             request.state.principal = principal
             # Modern MCP includes routing headers. The dispatch check above also covers legacy clients.
             name = request.headers.get("mcp-name", "")
-            scope = SCOPES.get(name)
+            scope = scopes.get(name)
             if (
                 request.headers.get("mcp-method") == "tools/call"
                 and scope
@@ -210,6 +246,12 @@ def build_remote(policy, store, verifier):
                     {"error": "insufficient_scope"}, 403, headers=headers
                 )
         response = await call_next(request)
+        if is_browser:
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self' https://login.microsoftonline.com; frame-src https://login.microsoftonline.com 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            )
         response.headers["Cache-Control"] = "no-store"
         return response
 

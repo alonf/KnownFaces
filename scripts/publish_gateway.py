@@ -8,15 +8,22 @@ import tempfile
 from pathlib import Path
 from uuid import UUID
 
-from scripts.azure_release import azure_cli, blocked_package_account, digest, run
+from scripts.azure_release import (
+    azure_cli,
+    blocked_package_account,
+    digest,
+    release_parameters,
+    run,
+)
 from scripts.package_gateway import package
+from scripts.release_identity_gate import check, github_api
 
 
 def publish(manifest, approved, azure, group, site, directory):
     payload, sha, code_sha = package()
     if (
         digest(manifest) != approved
-        or manifest["state"] != "blocked"
+        or manifest["state"] not in {"blocked", "production-blocked"}
         or manifest["package_sha"] != sha
         or manifest["gateway_sha"] != code_sha
     ):
@@ -91,19 +98,27 @@ def main():
     group = os.environ["KF_GROUP"]
     site = os.environ["KF_SITE"]
     _, package_sha, gateway_sha = package()
-    parameters = {
-        "siteName": site,
-        "location": os.environ["KF_LOCATION"],
-        "edgeState": "blocked",
-        "attachRelay": True,
-        "packageSha": package_sha,
-        "gatewaySha": gateway_sha,
-    }
+    if manifest["state"] not in {"blocked", "production-blocked"}:
+        cli.error("Publication requires a reviewed blocked state")
+    parameters = release_parameters(
+        manifest["state"], site, os.environ["KF_LOCATION"], package_sha, gateway_sha
+    )
     if (
         digest([f"/subscriptions/{sub}/resourceGroups/{group}", parameters])
         != manifest["target_sha"]
     ):
         cli.error("Operator environment differs from the approved deployment target")
+
+    check(
+        manifest,
+        dict(
+            os.environ,
+            OPERATION="publish-gateway",
+            GITHUB_SHA=manifest["commit"],
+            APPROVED_DIGEST=args.digest,
+        ),
+        github_api,
+    )
 
     def azure(*command):
         return run(

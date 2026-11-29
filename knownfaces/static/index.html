@@ -27,6 +27,15 @@
         </form>
       </section>
       <section id="directory" hidden>
+        <section id="photo-review" hidden aria-label="Snapshot review">
+          <h1>Snapshot review</h1>
+          <p id="photo-event"></p>
+          <div class="photo-frame">
+            <img id="photo-preview" alt="Saved event with numbered person observations" />
+            <svg id="photo-overlay" aria-hidden="true"><rect id="photo-selection" width="0" height="0" /></svg>
+          </div>
+          <ol id="photo-people"></ol>
+        </section>
         <div class="bar">
           <h1>Face directory</h1>
           <button id="upload" class="primary">＋ Upload reference</button>

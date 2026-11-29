@@ -93,6 +93,14 @@ docker compose cp knownfaces:/tmp/knownfaces-backup.db ./knownfaces-backup.db
 
 To restore into a **fresh volume**, copy the backup to `/data/knownfaces.db` before starting the service and give the container user (UID 10001) read/write access. Keep the original volume until the restored service's image and identity counts have been checked. Preserve `/data/credentials.json` separately to retain existing tokens, or allow the fresh instance to generate new ones. Pending webhook deliveries can resume when the destination is configured. Inspect volume usage with `docker compose exec knownfaces du -sh /data`.
 
+## Photos submitted by an agent
+
+The agent can upload one original image through the authenticated remote MCP. KnownFaces saves it at home, returns its signed-in review link and can compare visible faces with a separate permission. The owner can label a selected person in chat, including someone facing away. For a Ring event the agent obtains the matched still using its own Ring access. [Photo submission and acceptance](docs/photo-review.md)
+
+
 ## License
 
 The KnownFaces source code is available under the [MIT License](LICENSE). The build downloads YuNet and SFace with their own licenses and includes the notices in the local image. The source repository contains no model weights or portrait fixtures. [YuNet license](https://github.com/opencv/opencv_zoo/blob/47534e27c9851bb1128ccc0102f1145e27f23f98/models/face_detection_yunet/LICENSE) · [SFace license](https://github.com/opencv/opencv_zoo/blob/47534e27c9851bb1128ccc0102f1145e27f23f98/models/face_recognition_sface/LICENSE)
+
+
+The production review link opens the existing snapshot screen over Azure HTTPS from a mobile browser. Entra authenticates the browser independently of the MCP connector. The gateway exposes read-only photo routes through the existing outbound Relay. [Production release and rollback](docs/production-photo-release.md)

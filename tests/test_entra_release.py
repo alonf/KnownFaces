@@ -1,0 +1,271 @@
+"""Exercise both modes at the CLI boundary without a tenant or delegated credentials."""
+
+import json
+import sys
+from urllib.parse import parse_qs, urlsplit
+from uuid import NAMESPACE_URL, UUID, uuid5
+
+import pytest
+
+from scripts import configure_entra as entra
+
+
+def uid(n):
+    return str(UUID(int=n))
+
+
+@pytest.fixture
+def graph_cli(tmp_path, monkeypatch):
+    c = dict(
+        subscription=uid(1),
+        resourceGroup="test-group",
+        siteName="fixture",
+        authorizedUser=uid(2),
+    )
+    tenant, api_id, client_id = uid(3), uid(4), uid(5)
+    origin = "https://fixture.azurewebsites.net"
+    policy = tmp_path / "installed.json"
+    policy.write_text(
+        json.dumps(
+            dict(
+                resource=origin + "/mcp",
+                tenant_id=tenant,
+                api_id=api_id,
+                connector_id=client_id,
+                authorized_user_oid=c["authorizedUser"],
+            )
+        )
+    )
+    marker = "KnownFaces-" + str(
+        uuid5(NAMESPACE_URL, c["subscription"] + "/test-group/fixture")
+    )
+
+    def app(role, aid, oid):
+        return dict(
+            id=oid,
+            appId=aid,
+            displayName="fixture-" + role,
+            tags=[marker],
+            signInAudience="AzureADMyOrg",
+            api={},
+            requiredResourceAccess=[],
+        )
+
+    api, client, browser = (
+        app("api", api_id, uid(6)),
+        app("chatgpt", client_id, uid(7)),
+        app("photo-review", uid(8), uid(9)),
+    )
+    client["web"] = {"redirectUris": ["https://chatgpt.com/connector/oauth/example"]}
+    apps = [api, client, browser]
+    principals = [
+        dict(appId=a["appId"], id=uid(20 + i), accountEnabled=True)
+        for i, a in enumerate(apps)
+    ]
+    grants = []
+    methods = []
+
+    def azure(*args):
+        if args[0] == "account":
+            return {"tenantId": tenant}
+        if args[0] == "webapp":
+            return {"defaultHostName": origin.removeprefix("https://")}
+        method = args[args.index("--method") + 1]
+        methods.append(method)
+        if method != "GET":
+            pytest.fail("Unexpected Graph mutation")
+        u = urlsplit(args[args.index("--url") + 1])
+        path = u.path.removeprefix("/v1.0/")
+        where = parse_qs(u.query).get("$filter", [""])[0]
+        if path == "applications":
+            result = [
+                a for a in apps if where == f"displayName eq '{a['displayName']}'"
+            ]
+        elif path == "servicePrincipals":
+            result = [s for s in principals if where == f"appId eq '{s['appId']}'"]
+        elif path == "oauth2PermissionGrants":
+            result = [g for g in grants if where == f"clientId eq '{g['clientId']}'"]
+        elif path.endswith(("/federatedIdentityCredentials", "/appRoleAssignments")):
+            result = []
+        else:
+            pytest.fail("Unplanned Graph read")
+        return {"value": result}
+
+    monkeypatch.setattr(entra, "config", lambda _: c)
+    monkeypatch.setattr(entra, "azure", azure)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "entra",
+            "--config",
+            "fixture",
+            "--private-dir",
+            str(tmp_path),
+            "--production-review",
+            "--home-policy",
+            str(policy),
+            "--workflow-scopes",
+            "intake",
+            "recognize",
+            "label",
+        ],
+    )
+    return browser, grants, principals, methods
+
+
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "credential",
+        "redirect",
+        "public-client",
+        "permission",
+        "consent",
+        "duplicate-consent",
+    ],
+)
+def test_invalid_browser_blocks_all_graph_writes(graph_cli, drift):
+    browser, grants, principals, methods = graph_cli
+    grant = dict(
+        id=uid(33),
+        clientId=principals[2]["id"],
+        resourceId=principals[0]["id"],
+        principalId=uid(2),
+        consentType="Principal",
+        scope=entra.PHOTO,
+    )
+    if drift == "credential":
+        browser["passwordCredentials"] = [{"keyId": uid(34)}]
+    if drift == "redirect":
+        browser["spa"] = {"redirectUris": ["https://other.invalid/photos/auth"]}
+    if drift == "public-client":
+        browser["isFallbackPublicClient"] = True
+    if drift == "permission":
+        browser["requiredResourceAccess"] = entra.resource_access(
+            uid(4), {"knownfaces.label"}
+        )
+    if drift == "consent":
+        grants.append(grant | {"consentType": "AllPrincipals"})
+    if drift == "duplicate-consent":
+        grants.extend([grant, grant])
+    sys.argv.extend(["--apply", "--approved-digest", "0" * 64])
+    with pytest.raises(SystemExit, match="browser|permission|consent"):
+        entra.main()
+    assert methods and set(methods) == {"GET"}
+
+
+def test_preview_reads_and_reports_separate_grants(graph_cli, capsys):
+    browser, _, _, methods = graph_cli
+    entra.main()
+    out = capsys.readouterr().out
+    report = json.loads(out.split("Graph review digest")[0])
+    assert report["photo-review"]["desiredGrant"] == [entra.PHOTO]
+    assert report["chatgpt"]["desiredGrant"] == [
+        "knownfaces.intake",
+        "knownfaces.label",
+        "knownfaces.read",
+        "knownfaces.recognize",
+    ]
+    assert browser["id"] not in out and "chatgpt.com" not in out
+    assert set(methods) == {"GET"}
+    seal = out.split("Graph review digest ")[1].strip()
+    browser["spa"] = {"redirectUris": ["https://fixture.azurewebsites.net/photos/auth"]}
+    sys.argv.extend(["--apply", "--approved-digest", seal])
+    with pytest.raises(SystemExit, match="reviewed production digest"):
+        entra.main()
+    assert set(methods) == {"GET"}
+
+
+def test_partial_browser_creation_resumes_without_duplicate_app_or_grant(graph_cli):
+    browser, _, principals, _ = graph_cli
+    origin = "https://fixture.azurewebsites.net"
+    scope_names = {
+        "knownfaces.read",
+        "knownfaces.intake",
+        "knownfaces.recognize",
+        "knownfaces.label",
+    }
+    from knownfaces.remote_policy import RemotePolicy
+    from pathlib import Path
+
+    installed = RemotePolicy.load(Path(sys.argv[sys.argv.index("--home-policy") + 1]))
+    marker = browser["tags"][0]
+    api, chat = (
+        {
+            "id": uid(6 + i),
+            "appId": str(a),
+            "api": {},
+            "web": {"redirectUris": ["https://chatgpt.com/connector/oauth/example"]}
+            if i
+            else {},
+        }
+        for i, a in enumerate((installed.api_id, installed.connector_id))
+    )
+    state = {
+        "api": {"app": api, "sp": principals[0], "grant": None},
+        "chatgpt": {"app": chat, "sp": principals[1], "grant": None},
+        "photo-review": {"app": None, "sp": None, "grant": None},
+    }
+    calls = []
+    broken = True
+
+    def graph(method, path, body):
+        nonlocal broken
+        calls.append((method, path))
+        if path == "applications":
+            return browser
+        if path.startswith("applications/"):
+            app = next(
+                v["app"]
+                for v in state.values()
+                if v["app"] and path.endswith(v["app"]["id"])
+            )
+            app.update(body)
+        elif path == "servicePrincipals":
+            if broken:
+                broken = False
+                raise RuntimeError("temporary replication delay")
+            return principals[2]
+        elif path == "oauth2PermissionGrants":
+            role = (
+                "chatgpt" if body["clientId"] == principals[1]["id"] else "photo-review"
+            )
+            state[role]["grant"] = body | {"id": uid(88)}
+        else:
+            pytest.fail("Unexpected write")
+
+    def diff():
+        return entra.validate(
+            state,
+            str(installed.tenant_id),
+            origin,
+            str(installed.authorized_user_oid),
+            scope_names,
+            None,
+            installed,
+            True,
+        )
+
+    def apply():
+        entra.reconcile(
+            graph,
+            "fixture",
+            marker,
+            state,
+            diff(),
+            origin,
+            str(installed.authorized_user_oid),
+            scope_names,
+            None,
+        )
+
+    with pytest.raises(RuntimeError, match="replication"):
+        apply()
+    assert state["photo-review"]["app"] and state["chatgpt"]["grant"]
+    apply()
+    prior = len(calls)
+    apply()
+    assert prior == len(calls)
+    assert calls.count(("POST", "applications")) == 1
+    assert calls.count(("POST", "oauth2PermissionGrants")) == 2

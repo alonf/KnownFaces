@@ -9,6 +9,7 @@ from uuid import UUID
 
 from scripts.azure_release import digest
 from scripts.bootstrap_infra import azure, command, config, identities
+from scripts.release_identity_gate import publish_target_state
 
 
 def verify_release_ruleset(live, desired):
@@ -240,6 +241,16 @@ def main():
     if args.migrate_ruleset is not None:
         migrate_ruleset(c["repository"], args.migrate_ruleset, args.digest)
         return
+    targets = c.get(
+        "publishTargets",
+        {
+            "production": (
+                f"/subscriptions/{c['subscription']}/resourceGroups/{c['resourceGroup']}"
+                f"/providers/Microsoft.Web/sites/{c['siteName']}"
+            )
+        },
+    )
+    publish_target_state(c["subscription"], c["resourceGroup"], c["siteName"], targets)
     if not args.apply:
         print(
             "Would add a protected main ruleset, main-only reviewed environments, OIDC settings and release switches for",
@@ -261,6 +272,8 @@ def main():
             KF_LOCATION=c["location"],
             KF_SITE=c["siteName"],
         )
+        if item["environment"] == "publish":
+            values["KF_PUBLISH_TARGETS"] = json.dumps(targets)
         if item["environment"].startswith("access-"):
             values["KF_ACCESS_CONFIG"] = json.dumps(
                 {

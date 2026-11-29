@@ -33,6 +33,7 @@ Obtain approval for a dedicated existing or new resource group, region, unique s
 3. **Package publication approval** permits uploading just the reviewed deterministic ZIP to the private container. Verify publicNetworkAccess is Disabled, main and SCM default Deny, external GET/POST to the intended site returns the platform block (normally 403), and the home listener is stopped. Record those checks before and after upload, while holding the exclusive change window. Build with `python -m scripts.package_gateway /private/packages`. Match the archive SHA-256 with the reviewed packageSha. Publish using the operator's short-lived Entra login, content-addressed name and a create-only condition. Verify the downloaded bytes match and grant the site identity its container-scoped read separately. Publishing cannot change site settings. A missing package, failed digest check or site blocked-state check stops activation. Disable ongoing write access after publication. Never put SAS URLs or publishing credentials in settings or GitHub.
 
    ```sh
+   # Load KF_PUBLISH_TARGETS from the private, reviewed publisher configuration.
    python -m scripts.publish_gateway --approved /private/review.json --digest "$APPROVED_DIGEST"
    ```
 

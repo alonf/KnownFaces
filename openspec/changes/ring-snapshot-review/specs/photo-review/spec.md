@@ -1,0 +1,57 @@
+## ADDED Requirements
+
+### Requirement: Exact event photo intake and review
+The service SHALL require an authorized caller to upload one bounded original, persist the original once, and return snapshot identity, capture metadata, stable marked people and authenticated review links.
+
+#### Scenario: Source media is unavailable
+- **WHEN** the exact event photo is unavailable
+- **THEN** the agent reports the source failure or pending state without submitting a substitute image or media URL
+
+#### Scenario: Same event is retried
+- **WHEN** the agent retries a saved event
+- **THEN** it receives the same snapshot and observations
+
+### Requirement: Owner-approved observation changes
+The service SHALL distinguish person detection, face evidence, model matches and owner labels. It SHALL validate orientation-corrected pixel coordinates, image identity, snapshot ownership, explicit approval and reference consent.
+
+#### Scenario: Back-facing visitor
+- **WHEN** the owner selects a person without a usable face
+- **THEN** an editable observation label can be recorded without creating a reference
+
+#### Scenario: Reanalysis after consented enrollment
+- **WHEN** the caller compares the saved observations again
+- **THEN** model results are updated separately from labels without duplicating the snapshot or creating another event
+
+### Requirement: One notification per event
+The notifying agent SHALL use bounded deadlines, send at most one ordinary push per event and dispatch urgent alerts immediately.
+
+#### Scenario: Slow recognition
+- **WHEN** recognition misses the budget
+- **THEN** the agent sends one pending alert and does not send a late follow-up
+
+
+### Requirement: Independent connector permissions
+The service SHALL accept image bytes with an intake grant independently of the source, and SHALL leave source access and exact event selection to the agent. It SHALL NOT store a source credential, fetch a submitted URL or require a camera allowlist for uploads.
+
+#### Scenario: Intake without tagging
+- **WHEN** an authorized agent saves a synthetic image and attempts to label a region without a label grant
+- **THEN** the upload returns the signed-in review link and the edit is denied without changing observations
+
+#### Scenario: Replay conflict
+- **WHEN** a caller reuses an event key and source camera with different original bytes or a different capture time
+- **THEN** the service rejects the conflicting submission and retains the first snapshot
+
+#### Scenario: Recognition budget expires after intake
+- **WHEN** the caller has saved the photo and the recognition budget expires
+- **THEN** the caller sends the retained original image and exact saved review link once, even when recognition never started
+
+### Requirement: Internet photo review
+The service SHALL provide a stable Azure HTTPS deep link per saved photo and reuse the existing review screen. It SHALL independently authorize metadata and preview reads for the configured browser client, tenant, user, API audience and view scope while leaving administration local.
+
+#### Scenario: Cellular sign-in
+- **WHEN** the authorized operator opens a snapshot link on cellular and signs in with Entra
+- **THEN** the same snapshot and its selectable marked people are displayed without a VPN
+
+#### Scenario: Withdrawn access
+- **WHEN** another user requests the metadata or preview, or the snapshot has expired, been deleted or been revoked
+- **THEN** the service withholds the protected content even if the URL is known

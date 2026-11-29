@@ -1,0 +1,691 @@
+"""Synthetic end-to-end HTTP/MCP and signed-in local review. No external accounts."""
+
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
+
+import jwt
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+import base64
+from knownfaces import photo_store
+from knownfaces.app import create_app
+from knownfaces.remote import build_remote
+from knownfaces.remote_oauth import EntraVerifier
+from knownfaces.remote_policy import RemotePolicy
+from knownfaces.remote_store import RemoteStore
+from knownfaces.retention import maintain
+from knownfaces.vision import Face
+from test_remote import invoke as call
+from test_remote import resource, signing_key  # noqa: F401 (shared pytest fixtures)
+
+
+def photo(color, rotate=False):
+    out = BytesIO()
+    im = Image.new("RGB", (320, 240), color)
+    exif = Image.Exif()
+    if rotate:
+        exif[274] = 6
+    im.save(out, "JPEG", exif=exif)
+    return out.getvalue()
+
+
+def upload(event, camera="cam"):
+    data = photo(
+        {"two": (255, 255, 0), "face": (255, 0, 0), "back": (0, 0, 255)}.get(
+            event, (0, 0, 0)
+        ),
+        event == "miss",
+    )
+    return dict(
+        cameraId=camera,
+        eventId=event,
+        capturedAt=CAPTURE,
+        imageBase64=base64.b64encode(data).decode(),
+    )
+
+
+CAPTURE = datetime.now(UTC).isoformat()
+
+
+class Vision:
+    def inspect(self, data):
+        image = Image.open(BytesIO(data))
+        red, green, _ = image.getpixel((0, 0))
+        faces = []
+        for i, present in enumerate([red > 150, green > 150]):
+            if present:
+                faces.append(
+                    Face(
+                        [20 + i * 150, 25, 24, 32],
+                        0.98,
+                        np.eye(128, dtype=np.float32)[i],
+                        b"crop",
+                    )
+                )
+        return "image/png", faces
+
+
+@pytest.fixture
+def flow(tmp_path, monkeypatch, request):
+    _, token, old, _, _ = request.getfixturevalue("resource")
+    keypair = request.getfixturevalue("signing_key")
+    policy = RemotePolicy.model_validate(
+        old.model_dump()
+        | {
+            "subjects": {},
+            "snapshots": {},
+            "cameras": {"cam": "primary"},
+            "photo_review": {
+                "app_origin": "https://review.example.invalid",
+                "permissions": ["intake", "label", "enroll"],
+                **(
+                    {
+                        "network": "internet",
+                        "app_origin": old.resource.removesuffix("/mcp"),
+                        "browser_client_id": "d8704786-d505-4a39-b3a1-4e18c82f9931",
+                    }
+                    if getattr(request, "param", None) == "internet"
+                    else {}
+                ),
+            },
+        }
+    )
+    policyfile = tmp_path / "policy.json"
+    policyfile.write_text(policy.model_dump_json())
+    monkeypatch.setenv("KF_REVIEW_POLICY", str(policyfile))
+    local = create_app(tmp_path, Vision())
+    db = RemoteStore(local.state.store.path, Vision(), policy)
+    verifier = EntraVerifier(policy)
+    key = jwt.PyJWK.from_dict(
+        jwt.algorithms.RSAAlgorithm.to_jwk(keypair.public_key(), as_dict=True)
+        | {"kid": "synthetic-key", "use": "sig", "alg": "RS256"}
+    )
+    verifier.keys.get_signing_keys = lambda **kwargs: [key]
+
+    monkeypatch.setattr(
+        photo_store,
+        "body_boxes",
+        lambda im: [[0, 5, 100, 180]] if im.getpixel((0, 0))[2] > 150 else [],
+    )
+    scopes = " ".join(
+        "knownfaces." + s for s in ("read", "intake", "label", "enroll", "recognize")
+    )
+    with (
+        TestClient(
+            build_remote(policy, db, verifier), base_url=policy.resource[:-4]
+        ) as remote,
+        TestClient(local) as ui,
+    ):
+
+        def invoke(name, params, scope=scopes):
+            reply = call(remote, token(scope), name, params)
+            if reply.status_code != 200:
+                return {"error": reply.status_code}
+            result = reply.json()["result"]
+            if result.get("isError"):
+                return {"error": result["content"][0]["text"]}
+            return result.get("structuredContent") or result["content"]
+
+        invoke.http = remote
+        invoke.token = token
+        invoke.remote_app = remote.app
+        invoke.bearer = token(scopes)
+        yield invoke, ui, db, policyfile
+
+
+def test_event_lifecycle(flow, tmp_path):
+    import json
+
+    invoke, ui, db, policyfile = flow
+    assert invoke("knownfaces_app", {})["appUrl"] == "https://review.example.invalid"
+
+    def submit(event, scope=None):
+        args = ("submit_photo", upload(event))
+        return invoke(*args, scope=scope) if scope else invoke(*args)
+
+    assert "error" in submit("face", "knownfaces.read")
+    receipt = submit("face", "knownfaces.intake")
+    assert "people" not in receipt and receipt["status"] == "saved"
+    a = submit("face")
+    assert a["status"] == "no_match"
+    assert submit("face") == a and len(a["people"]) == 1
+    sid = a["snapshotId"]
+    p = a["people"][0]
+    edit = dict(
+        snapshotId=sid,
+        imageRevision=a["imageRevision"],
+        personObservationId=p["personObservationId"],
+        revision=0,
+        ownerApproved=True,
+    )
+    assert "error" in invoke(
+        "label_person",
+        edit | {"ownerLabel": "Example"},
+        "knownfaces.read knownfaces.intake knownfaces.recognize",
+    )
+    assert "error" in invoke(
+        "label_person", edit | {"ownerLabel": "Example", "ownerApproved": False}
+    )
+    result = invoke("label_person", edit | {"ownerLabel": "דמות בדיקה"})
+    assert result["people"][0]["ownerLabel"] == "דמות בדיקה"
+    reviewpath = "/v1/photo-review/" + sid
+    assert (
+        ui.get(reviewpath).status_code == 401
+        and ui.get(reviewpath + "/preview").status_code == 401
+    )
+    creds = json.loads((tmp_path / "credentials.json").read_text())
+    assert (
+        ui.get(
+            reviewpath, headers={"authorization": "Bearer " + creds["read"]}
+        ).status_code
+        == 403
+    )
+    assert (
+        ui.post(
+            "/login", json={"token": creds["admin"]}, headers={"x-knownfaces-ui": "1"}
+        ).status_code
+        == 200
+    )
+    assert ui.get(result["reviewUrl"].split(".invalid")[1]).status_code == 200
+    assert ui.get(reviewpath).json()["people"] == result["people"]
+    assert ui.get(reviewpath + "/preview").headers["content-type"] == "image/jpeg"
+    assert invoke("preview_photo", {"snapshotId": sid})[0]["type"] == "image"
+    edit["revision"] = 1
+    assert "error" in invoke("enroll_face", edit | {"subjectOptedIn": False})
+    assert "error" in invoke(
+        "enroll_face", edit | {"subjectOptedIn": True}, "knownfaces.label"
+    )
+    enrolled = invoke("enroll_face", edit | {"subjectOptedIn": True})
+    assert enrolled["people"][0]["modelResult"] == "no_match"
+    again = invoke("analyze_photo", {"snapshotId": sid})
+    assert again["status"] == "match" and again["people"][0]["faceId"] == p["faceId"]
+    assert again["people"][0]["modelMatch"]["name"] == result["people"][0]["ownerLabel"]
+    with db.connection() as sql:
+        assert [
+            sql.execute("SELECT count(*) FROM " + t).fetchone()[0]
+            for t in ("ring_photos", "samples", "deliveries")
+        ] == [1, 1, 0]
+    with db.connection() as sql:
+        assert sql.execute("SELECT count(*) FROM ring_sightings").fetchone()[0] == 0
+    next_photo = submit("two")
+    assert next_photo["status"] == "match"
+    invoke("analyze_photo", {"snapshotId": next_photo["snapshotId"]})
+    now = datetime.now(UTC)
+    history = invoke(
+        "visit_history",
+        dict(
+            subject=again["people"][0]["modelMatch"]["personId"],
+            start=(now - timedelta(hours=1)).isoformat(),
+            end=(now + timedelta(hours=1)).isoformat(),
+        ),
+    )
+    assert len(history["observations"]) == 1
+    with db.connection() as sql:
+        assert sql.execute("SELECT count(*) FROM ring_sightings").fetchone()[0] == 1
+    policy = json.loads(policyfile.read_text())
+    policy["photo_review"] = None
+    policyfile.write_text(json.dumps(policy))
+    assert (
+        ui.get(reviewpath).status_code == 404
+        and ui.get(reviewpath + "/preview").status_code == 404
+    )
+    maintain(db.path, forget=again["people"][0]["modelMatch"]["personId"], apply=True)
+    assert "error" in invoke("review_photo", {"snapshotId": sid})
+
+
+def test_back_missed_two_and_limits(flow):
+    invoke, ui, db, _ = flow
+
+    def submit(event):
+        return invoke("submit_photo", upload(event))
+
+    assert (
+        invoke("submit_photo", upload("back", "unmapped"))["status"] == "no_usable_face"
+    )
+    back = submit("back")
+    p = back["people"][0]
+    assert p["faceId"] is None and back["status"] == "no_usable_face"
+    edit = dict(
+        snapshotId=back["snapshotId"],
+        imageRevision=back["imageRevision"],
+        revision=0,
+        ownerApproved=True,
+        personObservationId=p["personObservationId"],
+    )
+    assert (
+        invoke("label_person", edit | {"ownerLabel": "Back"})["people"][0]["ownerLabel"]
+        == "Back"
+    )
+    assert "error" in invoke(
+        "enroll_face", edit | {"revision": 1, "subjectOptedIn": True}
+    )
+    assert len(submit("two")["people"]) == 2
+    missed = submit("miss")
+    assert (missed["width"], missed["height"]) == (240, 320) and missed[
+        "status"
+    ] == "no_person_detected"
+    args = dict(
+        snapshotId=missed["snapshotId"],
+        imageRevision=missed["imageRevision"],
+        box=[2, 4, 100, 150],
+        revision=0,
+        ownerApproved=True,
+        ownerLabel="Manual",
+    )
+    assert "error" in invoke("label_person", args | {"imageRevision": "wrong"})
+    assert "error" in invoke("label_person", args | {"box": [220, 5, 30, 10]})
+    assert "error" in invoke(
+        "label_person",
+        edit
+        | {
+            "snapshotId": missed["snapshotId"],
+            "imageRevision": missed["imageRevision"],
+            "ownerLabel": "Wrong target",
+        },
+    )
+    preview = dict(
+        snapshotId=missed["snapshotId"],
+        imageRevision=missed["imageRevision"],
+        candidateBoxes=[args["box"]],
+    )
+    assert invoke("preview_photo", preview)[0]["type"] == "image"
+    assert "error" in invoke("preview_photo", preview | {"imageRevision": "stale"})
+    assert not invoke("review_photo", {"snapshotId": missed["snapshotId"]})["people"]
+    manual = invoke("label_person", args)["people"][0]
+    assert manual["source"] == "manual" and manual["faceId"] is None
+    args.pop("box")
+    args["personObservationId"] = manual["personObservationId"]
+    assert (
+        invoke("label_person", args | {"revision": 1, "ownerLabel": "Correction"})[
+            "people"
+        ][0]["ownerLabel"]
+        == "Correction"
+    )
+    assert (
+        invoke("label_person", args | {"revision": 2, "ownerLabel": None})["people"][0][
+            "ownerLabel"
+        ]
+        is None
+    )
+    with db.connection() as sql:
+        assert sql.execute("SELECT count(*) FROM samples").fetchone()[0] == 0
+    maintain(db.path, apply=True, now=datetime.now(UTC) + timedelta(days=8))
+    assert "error" in invoke("review_photo", {"snapshotId": missed["snapshotId"]})
+
+
+def test_notifications_and_withdrawal(flow):
+    invoke, _, db, _ = flow
+    now = datetime.now(UTC).isoformat()
+    timing = dict(personVisible=True, photoAvailableAt=now, eventReceivedAt=now)
+    assert "error" in invoke("prepare_photo_alert", timing)
+    first = invoke("submit_photo", upload("face") | {"recognize": False})
+    missed = invoke("submit_photo", upload("miss") | {"recognize": False})
+    args = timing | {"snapshotId": first["snapshotId"]}
+    outcome = invoke("prepare_photo_alert", args)
+    assert (
+        outcome["action"] == "send_once"
+        and outcome["status"] == "no_match"
+        and outcome["reviewUrl"]
+    )
+    assert invoke("prepare_photo_alert", args) == {"action": "already_handled"}
+    delivery = dict(cameraId="cam", eventId="face", delivered=False)
+    assert invoke("photo_alert_delivery", delivery) == outcome
+    assert invoke("photo_alert_delivery", delivery | {"delivered": True}) == {
+        "action": "already_handled"
+    }
+    assert invoke("photo_alert_delivery", delivery) == {"action": "already_handled"}
+    assert invoke("prepare_photo_alert", args | {"urgent": True}) == {
+        "action": "send_urgent_immediately"
+    }
+    assert (
+        invoke("prepare_photo_alert", args | {"snapshotId": missed["snapshotId"]})[
+            "status"
+        ]
+        == "no_usable_face"
+    )
+    late = invoke("submit_photo", upload("wait") | {"recognize": False})
+    late_args = args | {
+        "snapshotId": late["snapshotId"],
+        "eventReceivedAt": "2020-01-01T00:00:00Z",
+    }
+    result = invoke("prepare_photo_alert", late_args)
+    assert (result["status"], result["useOriginalPhoto"], result["reviewUrl"]) == (
+        "pending",
+        True,
+        late["reviewUrl"],
+    )
+    assert invoke("prepare_photo_alert", late_args) == {"action": "already_handled"}
+    assert invoke("prepare_photo_alert", {"urgent": True, "personVisible": True}) == {
+        "action": "send_urgent_immediately"
+    }
+    assert (
+        maintain(db.path, ring_snapshot=outcome["snapshotId"], apply=True)[
+            "ring_snapshots"
+        ]
+        == 1
+    )
+    assert "error" in invoke("submit_photo", upload("face"))
+
+
+def test_budget_preserves_photo_and_urgent_never_waits():
+    import asyncio
+    from knownfaces.photo_alert import prepare
+
+    async def scenario():
+        counts = []
+
+        saved = {
+            "snapshotId": "test",
+            "reviewUrl": "https://owner.invalid/?snapshot=test",
+            "appUrl": "https://owner.invalid",
+            "cameraId": "",
+            "eventId": "test",
+            "networkRequirement": "vpn",
+        }
+
+        async def slow():
+            counts.append("recognition")
+            await asyncio.sleep(2)
+
+        async def claim(decision):
+            counts.append("claim")
+            return "key"
+
+        result = await asyncio.wait_for(
+            prepare(saved=saved, analyze=slow, claim=claim, budget=0.02, visible=True),
+            0.6,
+        )
+        assert result["status"] == "pending" and result["useOriginalPhoto"]
+        assert result["reviewUrl"] == saved["reviewUrl"] and counts == [
+            "recognition",
+            "claim",
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_bounded_upload_and_conflicts(flow):
+    invoke, _, db, _ = flow
+    args = upload("camera-free")
+    del args["cameraId"]
+    p = invoke("submit_photo", args)
+    assert p["snapshotId"] and p["cameraId"] == ""
+    assert invoke("submit_photo", args) == p
+    assert "error" in invoke(
+        "submit_photo", args | {"imageBase64": upload("face")["imageBase64"]}
+    )
+    assert "error" in invoke(
+        "submit_photo",
+        args | {"capturedAt": (datetime.now(UTC) - timedelta(minutes=1)).isoformat()},
+    )
+    assert "error" in invoke(
+        "submit_photo", args | {"imageBase64": "A" * (photo_store.MAX_BASE64 + 4)}
+    )
+    for value in (
+        "https://example.invalid/private",
+        "",
+        "NO!",
+        base64.b64encode(b"not a photo").decode(),
+    ):
+        assert "error" in invoke("submit_photo", args | {"imageBase64": value})
+    with db.connection() as sql:
+        assert sql.execute("SELECT count(*) FROM ring_photos").fetchone()[0] == 1
+
+
+def test_png_above_legacy_transport_limit(flow):
+    invoke, _, _, _ = flow
+    out = BytesIO()
+    rng = np.random.default_rng(42)
+    Image.fromarray(rng.integers(0, 255, size=(256, 256, 3), dtype="uint8")).save(
+        out, format="PNG"
+    )
+    payload = base64.b64encode(out.getvalue()).decode()
+    assert len(payload) > 32768
+    result = invoke(
+        "submit_photo",
+        {"eventId": "generated-png", "capturedAt": CAPTURE, "imageBase64": payload},
+        "knownfaces.intake",
+    )
+    assert result["status"] == "saved" and result["width"] == 256
+
+
+def test_streamable_mcp_client(flow):
+    import asyncio
+    import socket
+    import threading
+    import time
+    import httpx2
+    import uvicorn
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+
+    invoke, _, _, _ = flow
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
+        # The outer test fixture owns the ASGI lifespan.
+        server = uvicorn.Server(
+            uvicorn.Config(
+                invoke.remote_app, log_level="error", lifespan="off", access_log=False
+            )
+        )
+        thread = threading.Thread(
+            target=server.run, kwargs={"sockets": [sock]}, daemon=True
+        )
+        thread.start()
+
+        async def scenario():
+            async with httpx2.AsyncClient(
+                headers={
+                    "Host": "agent.example.invalid",
+                    "Authorization": "Bearer " + invoke.bearer,
+                },
+                trust_env=False,
+            ) as http:
+                async with Client(
+                    streamable_http_client(url, http_client=http)
+                ) as client:
+
+                    async def call(name, args):
+                        result = await client.call_tool(name, args)
+                        assert not result.is_error, result.content
+                        return result.structured_content
+
+                    receipt = await call("submit_photo", upload("face"))
+                    person = receipt["people"][0]
+                    args = {
+                        "snapshotId": receipt["snapshotId"],
+                        "imageRevision": receipt["imageRevision"],
+                        "revision": 0,
+                        "personObservationId": person["personObservationId"],
+                        "ownerApproved": True,
+                    }
+                    await call(
+                        "label_person", args | {"ownerLabel": "Synthetic visitor"}
+                    )
+                    await call(
+                        "enroll_face",
+                        args | {"revision": 1, "subjectOptedIn": True},
+                    )
+                    result = await call(
+                        "analyze_photo", {"snapshotId": receipt["snapshotId"]}
+                    )
+                    assert (
+                        result["status"] == "match"
+                        and result["people"][0]["ownerLabel"] == "Synthetic visitor"
+                    )
+                    back = await call("submit_photo", upload("back"))
+                    assert back["people"][0]["faceId"] is None
+                    reply = await client.call_tool(
+                        "preview_photo", {"snapshotId": back["snapshotId"]}
+                    )
+                    assert any(item.type == "image" for item in reply.content)
+
+        try:
+            for _ in range(100):
+                if server.started:
+                    break
+                time.sleep(0.02)
+            assert server.started
+            asyncio.run(asyncio.wait_for(scenario(), 25))
+        finally:
+            server.should_exit = True
+            thread.join(6)
+
+
+def test_snapshot_conflicts_scope_and_original(flow):
+    from concurrent.futures import ThreadPoolExecutor
+    from knownfaces.photo_store import PhotoStore, owner_id
+    from knownfaces.store import Conflict, Missing
+
+    _, _, base, path = flow
+    policy = RemotePolicy.load(path)
+    store = PhotoStore(base.path, Vision(), policy)
+    owner = owner_id(policy)
+    jpg = photo((255, 0, 0), True)
+    at = datetime.now(UTC).isoformat()
+
+    def intake(_):
+        return store.save(owner, "cam", "race", jpg, at)
+
+    with ThreadPoolExecutor(4) as workers:
+        receipts = list(workers.map(intake, range(4)))
+    sid = receipts[0]["snapshotId"]
+    assert all(r == receipts[0] for r in receipts)
+    with pytest.raises(Conflict):
+        store.save(owner, "cam", "race", photo((0, 0, 0)), at)
+    with pytest.raises(Missing):
+        store.read("other-operator", sid)
+    with pytest.raises(ValueError):
+        store.save(owner, "cam", "large", b"x" * (photo_store.MAX_PHOTO + 1), at)
+    other = store.save(owner, "cam", "different", jpg, at)
+    with pytest.raises(Conflict):
+        store.change(
+            owner,
+            other["snapshotId"],
+            receipts[0]["imageRevision"],
+            None,
+            [1, 2, 3, 4],
+            0,
+            "Label",
+            True,
+        )
+    with base.connection() as db:
+        assert (
+            db.execute(
+                "SELECT original FROM ring_photos WHERE id=?", (sid,)
+            ).fetchone()[0]
+            == jpg
+        )
+    assert all(base.admit_photo(owner) for _ in range(30))
+    assert not base.admit_photo(owner)
+
+
+def test_ambiguous_face_and_detector_failure(flow, monkeypatch):
+    invoke, _, _, _ = flow
+    monkeypatch.setattr(
+        photo_store, "body_boxes", lambda im: [[0, 0, 100, 160], [5, 5, 110, 170]]
+    )
+    result = invoke("submit_photo", upload("face"))
+    assert len(result["people"]) == 2 and all(
+        p["faceId"] is None for p in result["people"]
+    )
+    assert (
+        len(result["faces"]) == 1 and result["faces"][0]["personObservationId"] is None
+    )
+
+    def unavailable(im):
+        raise RuntimeError("Detector unavailable")
+
+    monkeypatch.setattr(photo_store, "body_boxes", unavailable)
+    result = invoke("submit_photo", upload("back"))
+    assert result["status"] == "failed" and result["reviewUrl"]
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_internet_snapshot_authorization(flow):
+    from uuid import UUID, uuid4
+
+    invoke, _, store, path = flow
+    policy = RemotePolicy.load(path)
+    saved = invoke("submit_photo", upload("face"))
+    sid = saved["snapshotId"]
+    assert saved["reviewUrl"] == policy.resource.removesuffix("/mcp") + "/photos/" + sid
+    assert saved == invoke("submit_photo", upload("face"))
+    http = invoke.http
+    page = http.get(saved["reviewUrl"])
+    assert (
+        page.status_code == 200
+        and 'class="remote-review"' in page.text
+        and "photo-preview" in page.text
+    )
+    assert (
+        "no-store" in page.headers["cache-control"]
+        and http.get("/photos/auth").status_code == 200
+    )
+    client = str(policy.photo_review.browser_client_id)
+
+    def auth(scope="knownfaces.photo.view", **kw):
+        return {
+            "Authorization": "Bearer " + invoke.token(scope, **({"azp": client} | kw))
+        }
+
+    good = auth()
+    for endpoint in ("/v1/photo-review/" + sid, "/v1/photo-review/" + sid + "/preview"):
+        assert http.get(endpoint).status_code == 401
+        for claim in ("oid", "azp", "tid", "aud", "iss"):
+            assert (
+                http.get(endpoint, headers=auth(**{claim: str(uuid4())})).status_code
+                == 401
+            )
+        assert http.get(endpoint, headers=auth("knownfaces.read")).status_code == 403
+        assert (
+            http.get(endpoint, headers=auth(azp=str(policy.connector_id))).status_code
+            == 401
+        )
+        r = http.get(endpoint, headers=good)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        if endpoint.endswith("preview"):
+            assert r.headers["content-type"] == "image/jpeg"
+        else:
+            assert r.json()["people"] == saved["people"]
+    assert http.post("/mcp", headers=good, json={}).status_code == 401
+    for blocked in (
+        "/v1/people",
+        "/v1/references",
+        "/login",
+        "/v1/samples/test/crop",
+        "/static/index.html",
+    ):
+        assert http.get(blocked, headers=good).status_code == 404
+    assert http.post("/v1/photo-review/" + sid, headers=good).status_code == 404
+    from knownfaces.photo_store import PhotoStore, owner_id
+
+    actor = owner_id(policy)
+    revoked = policy.model_copy(
+        update={
+            "photo_review": policy.photo_review.model_copy(
+                update={"revoked_snapshots": {UUID(sid)}}
+            )
+        }
+    )
+    from knownfaces.store import Missing
+
+    with pytest.raises(Missing):
+        PhotoStore(store.path, None, revoked).read(actor, sid, True)
+    with store.connection(write=True) as db:
+        db.execute("UPDATE ring_photos SET expires='2000' WHERE id=?", (sid,))
+    assert (
+        http.get("/v1/photo-review/" + sid + "/preview", headers=good).status_code
+        == 404
+    )
+
+
+def test_read_can_be_revoked_while_intake_remains_enabled(flow):
+    _, _, _, path = flow
+    policy = RemotePolicy.load(path).model_copy(update={"read_enabled": False})
+    assert "knownfaces.read" not in policy.enabled_scopes
+    assert "knownfaces.intake" in policy.enabled_scopes

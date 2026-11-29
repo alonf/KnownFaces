@@ -82,3 +82,24 @@ test('canonical headers, challenge, methods, incremental SSE and disconnect', {t
   backend.close();
   assert.equal((await request(edge,'/mcp')).statusCode,503);
 });
+
+test('only exact browser GET paths reach the review projection in production',async t=>{
+  const sid='01234567-89ab-4cde-8123-456789abcdef';
+  const backend=http.createServer((req,res)=>{
+    assert.equal(req.headers.cookie,undefined);
+    assert.equal(req.headers.authorization,req.url.startsWith('/v1/')?'Bearer fixture':undefined);
+    res.writeHead(200,{'cache-control':'public','set-cookie':'untrusted=x','content-type':'text/plain'}).end('ok');
+  });
+  const origin=await listen(t,backend);
+  const port=await listen(t,gateway(host,true,(opts,cb)=>{
+    assert.equal(opts.port,8094);
+    return http.request({...opts,hostname:'127.0.0.1',port:origin},cb);
+  },true));
+  for(const path of ['/photos','/photos/'+sid,'/photos/auth','/photos/config','/static/review-auth.js','/v1/photo-review/'+sid+'/preview']){
+    const res=await request(port,path,'GET',{cookie:'local=fixture',authorization:'Bearer fixture'});
+    assert.equal(res.statusCode,200);assert.equal(res.headers['cache-control'],'no-store');assert.equal(res.headers['set-cookie'],undefined);
+  }
+  for(const path of ['/photos/'+sid+'?token=x','/photos/../admin','/static/index.html','/v1/people','/login','/v1/photo-review/'+sid+'/original'])
+    assert.equal((await request(port,path)).statusCode,404);
+  assert.equal((await request(port,'/photos/'+sid,'POST')).statusCode,404);
+});
