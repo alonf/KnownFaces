@@ -15,6 +15,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.13'
@@ -31,3 +32,21 @@ jobs:
           echo "$RUNNER_TEMP/kf-npm/node_modules/.bin" >> "$GITHUB_PATH"
           bash scripts/install-bicep.sh
       - run: python -m scripts.ci
+        env:
+          KF_COMPAT_BASE: ${{ vars.KF_COMPAT_BASE }}
+          KF_CI_OUTPUT: ${{ github.event_name == 'push' && github.ref_protected && github.ref == 'refs/heads/main' && format('{0}/edge', runner.temp) || '' }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'push' && github.ref_protected && github.ref == 'refs/heads/main'
+        with:
+          name: tested-edge
+          path: ${{ runner.temp }}/edge
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'push' && github.ref_protected && github.ref == 'refs/heads/main'
+        with:
+          name: tested-home
+          path: ${{ runner.temp }}/home-image/home.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30

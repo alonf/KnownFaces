@@ -120,6 +120,14 @@ def snapshot(private):
     )
     if not re.fullmatch("[A-Za-z0-9_-]+", volume):
         raise SystemExit("Missing named gallery volume")
+    hcm = (
+        guest("sudo -n grep '^KF_HCM_IMAGE=' /opt/knownfaces-home/current/images.env")
+        .decode()
+        .strip()
+    )
+    listener = re.fullmatch(r"KF_HCM_IMAGE=knownfaces-home-hcm:([a-f0-9]{40})", hcm)
+    if not listener:
+        raise SystemExit("Unknown installed relay image")
     for service in ("local", "mcp", "listener"):
         detail = (
             guest(
@@ -130,7 +138,7 @@ def snapshot(private):
             .decode()
             .strip()
         )
-        if detail != "healthy " + sha:
+        if detail != "healthy " + (listener[1] if service == "listener" else sha):
             raise SystemExit(
                 "Unhealthy container or unexpected image revision: " + service
             )

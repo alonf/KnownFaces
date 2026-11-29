@@ -20,17 +20,31 @@ def check(*args, **kwargs):
 
 def check_standalone_review_policy():
     command = [
-        "docker", "compose", "-f", "compose.yaml", "-f", "deploy/remote.compose.yaml",
-        "--profile", "remote-mcp", "config", "--format", "json",
+        "docker",
+        "compose",
+        "-f",
+        "compose.yaml",
+        "-f",
+        "deploy/remote.compose.yaml",
+        "--profile",
+        "remote-mcp",
+        "config",
+        "--format",
+        "json",
     ]
     source = Path("deploy/policy.example.json").resolve()
-    config = json.loads(subprocess.check_output(
-        command, env={**os.environ, "KF_REMOTE_POLICY_FILE": str(source)}
-    ))
-    for service, variable in (("knownfaces", "KF_REVIEW_POLICY"), ("remote-mcp", "KF_REMOTE_POLICY")):
+    config = json.loads(
+        subprocess.check_output(
+            command, env={**os.environ, "KF_REMOTE_POLICY_FILE": str(source)}
+        )
+    )
+    for service, variable in (
+        ("knownfaces", "KF_REVIEW_POLICY"),
+        ("remote-mcp", "KF_REMOTE_POLICY"),
+    ):
         settings = config["services"][service]
         path = settings["environment"][variable]
-        mount, = (v for v in settings["volumes"] if v["target"] == path)
+        (mount,) = (v for v in settings["volumes"] if v["target"] == path)
         assert mount["type"] == "bind" and Path(mount["source"]) == source
         assert mount["read_only"]
         # Compose versions may omit false defaults in normalized JSON.
@@ -66,7 +80,15 @@ def main():
                     str(Path(directory) / (source.stem + ".json")),
                 ]
             )
-        payload, _, code_sha = package()
+        artifact = os.environ.get("KF_CI_OUTPUT")
+        revision = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True
+        ).strip()
+        payload, zip_sha, code_sha = package(revision)
+        if artifact:
+            output = Path(artifact)
+            output.mkdir(parents=True, exist_ok=True)
+            (output / "gateway.zip").write_bytes(payload)
         site_root = Path(directory) / "wwwroot"
         with ZipFile(BytesIO(payload)) as archive:
             archive.extractall(site_root)
@@ -88,7 +110,46 @@ def main():
             "node",
             "/check.cjs",
         )
-    check("node", "--test", "gateway/gateway.test.cjs", "gateway/review-ui.test.cjs")
+    check(
+        "node",
+        "--test",
+        "gateway/gateway.test.cjs",
+        "gateway/review-ui.test.cjs",
+        "gateway/routine.test.cjs",
+    )
+    # Run the same network-level synthetic review with each side upgraded first.
+    root = Path.cwd()
+    baseline = (
+        os.environ.get("KF_COMPAT_BASE") or "437a8a6bd89cad27df6f0d8eb6ff0a47aa798718"
+    )
+    with tempfile.TemporaryDirectory() as prior:
+        archive = subprocess.check_output(
+            [
+                "git",
+                "archive",
+                "--format=zip",
+                baseline,
+                "knownfaces",
+                "gateway/gateway.cjs",
+            ]
+        )
+        with ZipFile(BytesIO(archive)) as old:
+            old.extractall(prior)
+        for home, edge in ((prior, root), (root, Path(prior))):
+            check(
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                str(root / "tests/test_mixed.py"),
+                cwd=home,
+                env={
+                    **os.environ,
+                    "PYTHONPATH": os.pathsep.join([str(home), str(root)]),
+                    "KF_TEST_MARKERS": "1",
+                    "KF_TEST_GATEWAY": str(edge / "gateway/gateway.cjs"),
+                },
+            )
     check_standalone_review_policy()
     check(
         "docker",
@@ -155,7 +216,15 @@ def main():
         "/check",
     )
     tag = "knownfaces-ci:local"
-    check("docker", "build", "-t", tag, ".")
+    check(
+        "docker",
+        "build",
+        "--label",
+        "org.opencontainers.image.revision=" + revision,
+        "-t",
+        tag,
+        ".",
+    )
     check(
         "docker",
         "run",
@@ -168,6 +237,35 @@ def main():
         "import cv2,numpy as np; from knownfaces.vision import Vision; from knownfaces.remote import create_remote; "
         "assert not create_remote().routes; assert not Vision().inspect(cv2.imencode('.png',np.zeros((64,64,3),np.uint8))[1].tobytes())[1]",
     )
+    if artifact:
+        import hashlib
+        import gzip
+
+        home = output.parent / "home-image"
+        home.mkdir()
+        image = subprocess.check_output(
+            ["docker", "inspect", "--format", "{{.Id}}", tag], text=True
+        ).strip()
+        with gzip.open(home / "home.tar.gz", "wb", compresslevel=1) as compressed:
+            with subprocess.Popen(
+                ["docker", "save", tag], stdout=subprocess.PIPE
+            ) as exporter:
+                shutil.copyfileobj(exporter.stdout, compressed)
+                if exporter.wait():
+                    raise RuntimeError("Cannot export tested image")
+        with (home / "home.tar.gz").open("rb") as stream:
+            tar_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        (output / "release.json").write_text(
+            json.dumps(
+                dict(
+                    commit=revision,
+                    zip=zip_sha,
+                    code=code_sha,
+                    image=image,
+                    archive=tar_sha,
+                )
+            )
+        )
     print("Local CI passed")
 
 

@@ -4,7 +4,7 @@ KnownFaces is a self-hosted face directory for camera snapshots. Send it a JPEG 
 
 ## Run locally
 
-For routine production releases, follow the [single-operator Actions runbook](docs/single-operator-release.md).
+Use [Release KnownFaces](docs/routine-release.md) for ordinary CI-tested packages after cutover. The pending photo-review migration uses the [reviewed production release](docs/single-operator-release.md).
 
 For the Azure gateway and home Docker installation, follow the [production deployment runbook](docs/production-deployment.md). It includes the GitHub Actions release stages, Hyper-V creation, existing Linux VM installation, image updates and rollback.
 
