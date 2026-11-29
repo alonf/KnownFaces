@@ -135,23 +135,39 @@ def test_activation_accepts_only_three_switches():
         inspect_plan(raw, INPUT | {"state": "synthetic"})
 
 
-@pytest.mark.parametrize("access", ["Disabled", "Enabled"])
-def test_publication_requires_blocked_site(access, tmp_path):
+@pytest.mark.parametrize(
+    "access,web,scm",
+    [
+        ("Disabled", "Deny", "Deny"),
+        ("Enabled", "Deny", "Deny"),
+        ("Disabled", "Allow", "Deny"),
+        ("Disabled", "Deny", "Allow"),
+        ("Disabled", None, "Deny"),
+    ],
+)
+def test_publication_requires_blocked_site(access, web, scm, tmp_path):
+    site_id = (
+        "/subscriptions/test/resourceGroups/group/providers/Microsoft.Web/sites/site"
+    )
+    base = "https://management.azure.com" + site_id
+    reads = []
     payload, sha, source_sha = package()
     manifest = {"state": "blocked", "package_sha": sha, "gateway_sha": source_sha}
     calls = []
 
     def azure(*args):
         calls.append(args[:3])
-        if args[:2] == ("webapp", "show"):
-            return json.dumps(access)
-        if args[:3] == ("webapp", "config", "show"):
-            return json.dumps(
-                {
-                    "ipSecurityRestrictionsDefaultAction": "Deny",
-                    "scmIpSecurityRestrictionsDefaultAction": "Deny",
-                }
-            )
+        if args[:4] == ("rest", "--method", "get", "--url"):
+            assert args[5:] == ("-o", "json")
+            reads.append(args[4])
+            props = {
+                base + "?api-version=2024-11-01": {"publicNetworkAccess": access},
+                base + "/config/web?api-version=2024-11-01": {
+                    "ipSecurityRestrictionsDefaultAction": web,
+                    "scmIpSecurityRestrictionsDefaultAction": scm,
+                },
+            }[args[4]]
+            return json.dumps({"properties": props})
         if args[:3] == ("storage", "account", "list"):
             return '["fixture"]'
         if args[:3] == ("storage", "blob", "exists"):
@@ -164,13 +180,20 @@ def test_publication_requires_blocked_site(access, tmp_path):
             return b""
         pytest.fail("Unexpected Azure command")
 
-    if access == "Enabled":
-        with pytest.raises(SystemExit, match="blocked site"):
-            publish(manifest, digest(manifest), azure, "group", "site", tmp_path)
+    if (access, web, scm) != ("Disabled", "Deny", "Deny"):
+        with pytest.raises(SystemExit, match="blocked site|ingress properties"):
+            publish(manifest, digest(manifest), azure, "group", site_id, tmp_path)
         assert ("storage", "blob", "upload") not in calls
     else:
-        publish(manifest, digest(manifest), azure, "group", "site", tmp_path)
-        assert calls.count(("webapp", "config", "show")) == 2
+        publish(manifest, digest(manifest), azure, "group", site_id, tmp_path)
+        assert (
+            reads
+            == [
+                base + "?api-version=2024-11-01",
+                base + "/config/web?api-version=2024-11-01",
+            ]
+            * 2
+        )
         assert calls.count(("storage", "blob", "upload")) == 1
 
 

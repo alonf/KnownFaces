@@ -227,7 +227,7 @@ def post_receipt(repo, bundle, stage, state, description):
 
 
 def blocked_site(cfg):
-    from scripts.azure_release import arm_properties, azure_cli, run
+    from scripts.azure_release import publication_ingress, azure_cli, run
 
     def arm(*args):
         return run(
@@ -241,13 +241,7 @@ def blocked_site(cfg):
         )
 
     rid = f"/subscriptions/{cfg['subscription']}/resourceGroups/{cfg['resourceGroup']}/providers/Microsoft.Web/sites/{cfg['siteName']}"
-    if (
-        arm_properties(arm, rid).get("publicNetworkAccess") != "Disabled"
-        or arm_properties(arm, rid + "/config/web").get(
-            "ipSecurityRestrictionsDefaultAction"
-        )
-        != "Deny"
-    ):
+    if publication_ingress(arm, rid) != ("Disabled", "Deny", "Deny"):
         raise SystemExit(
             "Expected blocked public ingress and default-deny web configuration"
         )
@@ -401,7 +395,7 @@ def migrate(graph, plan, release, private, cfg):
     install_home(release, policy)
 
 
-def private_steps(bundle, seal, cpath, cfg, private, env):
+def private_steps(bundle, seal, cpath, cfg, private, env, recover_from=None):
     repo = cfg["repository"]
     release = env["GITHUB_SHA"]
     check_approval(bundle, seal, env, github_api)
@@ -438,12 +432,15 @@ def private_steps(bundle, seal, cpath, cfg, private, env):
             or fresh["settings_sha"] != bundle["blocked"]["previous_settings_sha"]
         ):
             raise SystemExit("Site revision changed after the approved preview")
+        if recover_from:
+            blocked_site(cfg)
         module(
             "capture_gateway",
             "--config",
             cpath,
             "--output",
             private / "gateway-before.json",
+            *(["--recover-from", recover_from] if recover_from else []),
         )
         (private / "home-before.json").write_text(json.dumps(home))
         (private / "policy-before.json").write_bytes(
@@ -522,6 +519,10 @@ def main():
     cli.add_argument("--connection", required=True, type=Path)
     cli.add_argument("--run", required=True)
     cli.add_argument("--digest", required=True)
+    cli.add_argument(
+        "--recover-from",
+        help="Reuse the verified active gateway backup from the run that blocked ingress",
+    )
     args = cli.parse_args()
     if (
         os.environ.get("GITHUB_ACTIONS")
@@ -584,7 +585,7 @@ def main():
     private = cpath.parent / ("release-" + args.run)
     private.mkdir(mode=0o700, exist_ok=False)
     workstation_ssh(args.connection, private)
-    private_steps(bundle, args.digest, cpath, cfg, private, env)
+    private_steps(bundle, args.digest, cpath, cfg, private, env, args.recover_from)
     print(
         "Workstation verification complete. Follow activation and HTTPS checks in the approved run."
     )

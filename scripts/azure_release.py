@@ -505,31 +505,23 @@ def require_review(manifest, original, seal):
         )
 
 
-def blocked_package_account(azure, group, site):
-    access = json.loads(
-        azure(
-            "webapp",
-            "show",
-            "-g",
-            group,
-            "-n",
-            site,
-            "--query",
-            "publicNetworkAccess",
-            "-o",
-            "json",
-        )
+def publication_ingress(azure, site_id):
+    site = arm_properties(azure, site_id)
+    web = arm_properties(azure, site_id + "/config/web")
+    values = (
+        site.get("publicNetworkAccess"),
+        web.get("ipSecurityRestrictionsDefaultAction"),
+        web.get("scmIpSecurityRestrictionsDefaultAction"),
     )
-    cfg = json.loads(
-        azure("webapp", "config", "show", "-g", group, "-n", site, "-o", "json")
-    )
-    if access != "Disabled" or any(
-        cfg.get(k) != "Deny"
-        for k in (
-            "ipSecurityRestrictionsDefaultAction",
-            "scmIpSecurityRestrictionsDefaultAction",
-        )
+    if values[0] not in ("Enabled", "Disabled") or any(
+        v not in ("Allow", "Deny") for v in values[1:]
     ):
+        raise SystemExit("Could not verify App Service ingress properties")
+    return values
+
+
+def blocked_package_account(azure, group, site_id):
+    if publication_ingress(azure, site_id) != ("Disabled", "Deny", "Deny"):
         raise SystemExit("Operation requires a verified blocked site")
     accounts = json.loads(
         azure(
@@ -552,7 +544,17 @@ def blocked_package_account(azure, group, site):
 def verify_relay(azure, group, site, subscription):
     """Verify deployed routing and authorization metadata without retrieving either key."""
     identity = json.loads(
-        azure("webapp", "identity", "show", "-g", group, "-n", site, "-o", "json")
+        azure(
+            "rest",
+            "--method",
+            "get",
+            "--url",
+            f"https://management.azure.com/subscriptions/{subscription}/resourceGroups/{group}/providers/Microsoft.Web/sites/{site}?api-version=2024-11-01",
+            "--query",
+            "identity",
+            "-o",
+            "json",
+        )
     )
     if identity.get("type") != "SystemAssigned" or not identity.get("principalId"):
         raise SystemExit("Unexpected gateway identity")
@@ -925,7 +927,11 @@ def main():
             ],
         ]
         if applying and state in {"synthetic", "production", "rollback"}:
-            account = blocked_package_account(azure, group, site)
+            account = blocked_package_account(
+                azure,
+                group,
+                inputs["group_id"] + "/providers/Microsoft.Web/sites/" + site,
+            )
             verify_relay(azure, group, site, sub)
             blob = Path(temp) / "verified.zip"
             azure(

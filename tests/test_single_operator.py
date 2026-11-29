@@ -279,6 +279,9 @@ def test_workflow_credentials_and_release_order():
         "Close unverified ingress",
     ]
     assert [n for n in names if n in sequence] == sequence
+    publisher_step = steps[names.index("Validate publisher identity")]
+    assert "scripts.publish_gateway --check-ingress-read" in publisher_step["run"]
+    assert publisher_step["env"]["AZURE_CONFIG_DIR"].endswith("/kf-publish")
     for step in steps:
         if step.get("uses", "").startswith("azure/login@"):
             assert steps.index(step) > names.index("Verify owner approval")
@@ -592,3 +595,54 @@ def test_cutover_uses_github_verified_immutable_repository_subject():
         config["sub_claim_prefix"] = wrong
         with pytest.raises(SystemExit):
             repository_subject("owner/test", api)
+
+
+def test_recover_only_matching_previously_approved_gateway():
+    from scripts.capture_gateway import recovery_record
+
+    cfg = dict(subscription="sub", resourceGroup="group", siteName="site")
+    base = "https://kf123456789abcd.blob.core.windows.net/gateway/"
+    active = dict(
+        KF_EDGE_STATE="synthetic",
+        KF_PACKAGE_SHA="a" * 64,
+        KF_GATEWAY_SHA="b" * 64,
+        KF_PACKAGE_LOADER="original",
+        KF_PACKAGE_URL=base + "a" * 64 + ".zip",
+    )
+    current = dict(
+        active,
+        KF_EDGE_STATE="blocked",
+        KF_PACKAGE_SHA="c" * 64,
+        KF_GATEWAY_SHA="d" * 64,
+        KF_PACKAGE_URL=base + "c" * 64 + ".zip",
+    )
+    record = dict(
+        subscription="sub",
+        resourceGroup="group",
+        site="site",
+        edgeState="synthetic",
+        packageSha="a" * 64,
+        gatewaySha="b" * 64,
+        loaderBase64="original",
+    )
+    prior = dict(
+        run="123",
+        target="/subscriptions/sub/resourcegroups/group/providers/microsoft.web/sites/site",
+        blocked=dict(
+            state="production-blocked",
+            previous_settings_sha=digest(active),
+            package_sha="c" * 64,
+            gateway_sha="d" * 64,
+        ),
+    )
+    assert recovery_record(cfg, "123", current, record, prior) == record
+    for live, saved, bundle in [
+        (current, record, dict(prior, run="234")),
+        (current, record, dict(prior, target="other")),
+        (dict(current, KF_PACKAGE_SHA="e" * 64), record, prior),
+        (dict(current, KF_PACKAGE_URL=base + "other.zip"), record, prior),
+        (current, dict(record, loaderBase64="changed"), prior),
+        (current, dict(record, edgeState="blocked"), prior),
+    ]:
+        with pytest.raises(SystemExit):
+            recovery_record(cfg, "123", live, saved, bundle)
