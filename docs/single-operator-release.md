@@ -50,6 +50,8 @@ az resource update --ids $siteId --set properties.publicNetworkAccess=Disabled -
 if ($LASTEXITCODE -ne 0 -or (az resource show --ids $siteId --query properties.publicNetworkAccess -o tsv) -ne 'Disabled') { throw 'Public ingress closure unconfirmed' }
 ```
 
+If publication fails after ingress closes and before the directory or home changes, start a fresh migration from the blocked site. On the trusted workstation, run `python -m scripts.azure_release operator-check --target production-blocked` with the production target variables. Use its `settings_sha` as the new dispatch’s **baseline**. After approval, add `--recover-from <most-recent-blocking-run-id>` to the workstation command. The workstation saves the approved manifest as `release-<run-id>/release.json`. Keep that directory for every blocking attempt. For older runs, place a privately saved `release.json` from the reviewed artifact there. Recovery verifies its digest against the owner’s GitHub approval even after the artifact expires. Each recovery records its predecessor and verifies each transition back to the original active gateway. The command verifies the original owner approval, matches the blocked package to that run and verifies the saved active gateway against its approved settings digest. It then takes a fresh guest backup. If a comparison fails, keep ingress closed and inspect the private recovery records.
+
 For a home rollback with the new image installed, restore the old policy **first**, then its compatible image. Inspect the installed commit on the guest and use that SHA for the Policy action.
 
 ```powershell

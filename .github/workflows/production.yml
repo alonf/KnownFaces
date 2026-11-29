@@ -119,6 +119,7 @@ jobs:
           test "$(az account show --query user.type -o tsv)" = servicePrincipal
           test "$(az account show --query user.name -o tsv)" = "$EXPECTED_CLIENT"
           python3 -m scripts.production_release verify-target
+          python3 -m scripts.publish_gateway --check-ingress-read
           account=$(az storage account list -g "$KF_GROUP" --query '[].name' -o tsv --only-show-errors)
           [[ "$account" =~ ^[a-z0-9]{3,24}$ ]]
           az storage blob list --account-name "$account" --container-name gateway --auth-mode login --num-results 1 --output none --only-show-errors

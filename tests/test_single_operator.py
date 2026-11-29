@@ -279,6 +279,9 @@ def test_workflow_credentials_and_release_order():
         "Close unverified ingress",
     ]
     assert [n for n in names if n in sequence] == sequence
+    publisher_step = steps[names.index("Validate publisher identity")]
+    assert "scripts.publish_gateway --check-ingress-read" in publisher_step["run"]
+    assert publisher_step["env"]["AZURE_CONFIG_DIR"].endswith("/kf-publish")
     for step in steps:
         if step.get("uses", "").startswith("azure/login@"):
             assert steps.index(step) > names.index("Verify owner approval")
@@ -592,3 +595,114 @@ def test_cutover_uses_github_verified_immutable_repository_subject():
         config["sub_claim_prefix"] = wrong
         with pytest.raises(SystemExit):
             repository_subject("owner/test", api)
+
+
+def test_recover_only_matching_previously_approved_gateway(tmp_path):
+    from scripts.capture_gateway import recovery_record, recover_chain, with_package
+
+    cfg = dict(subscription="sub", resourceGroup="group", siteName="site")
+    base = "https://kf123456789abcd.blob.core.windows.net/gateway/"
+    active = dict(
+        KF_EDGE_STATE="synthetic",
+        KF_PACKAGE_SHA="a" * 64,
+        KF_GATEWAY_SHA="b" * 64,
+        KF_PACKAGE_LOADER="original",
+        KF_PACKAGE_URL=base + "a" * 64 + ".zip",
+    )
+    current = dict(
+        active,
+        KF_EDGE_STATE="blocked",
+        KF_PACKAGE_SHA="c" * 64,
+        KF_GATEWAY_SHA="d" * 64,
+        KF_PACKAGE_URL=base + "c" * 64 + ".zip",
+    )
+    record = dict(
+        subscription="sub",
+        resourceGroup="group",
+        site="site",
+        edgeState="synthetic",
+        packageSha="a" * 64,
+        gatewaySha="b" * 64,
+        loaderBase64="original",
+    )
+    prior = dict(
+        run="123",
+        target="/subscriptions/sub/resourcegroups/group/providers/microsoft.web/sites/site",
+        blocked=dict(
+            state="production-blocked",
+            previous_settings_sha=digest(active),
+            package_sha="c" * 64,
+            gateway_sha="d" * 64,
+        ),
+    )
+    assert recovery_record(cfg, "123", current, record, prior) == record
+    for live, saved, bundle in [
+        (current, record, dict(prior, run="234")),
+        (current, record, dict(prior, target="other")),
+        (dict(current, KF_PACKAGE_SHA="e" * 64), record, prior),
+        (dict(current, KF_PACKAGE_URL=base + "other.zip"), record, prior),
+        (current, dict(record, loaderBase64="changed"), prior),
+        (current, dict(record, edgeState="blocked"), prior),
+    ]:
+        with pytest.raises(SystemExit):
+            recovery_record(cfg, "123", live, saved, bundle)
+
+    original = tmp_path / "release-123"
+    original.mkdir()
+    (original / "gateway-before.json").write_text(json.dumps(record))
+    retry = tmp_path / "release-456"
+    retry.mkdir()
+    link = retry / "gateway-recovery.json"
+    link.write_text(json.dumps(dict(run="123", loader=current["KF_PACKAGE_LOADER"])))
+    latest = with_package(current, "blocked", "e" * 64, "f" * 64, "next loader")
+    successor = dict(
+        prior,
+        run="456",
+        blocked=dict(
+            prior["blocked"],
+            package_sha="e" * 64,
+            gateway_sha="f" * 64,
+            previous_settings_sha=digest(current),
+        ),
+    )
+    bundles = {"123": prior, "456": successor}
+
+    def fetch(config, rid, directory):
+        return bundles[rid]
+
+    assert recover_chain(cfg, "456", latest, tmp_path, fetch) == record
+    link.write_text(json.dumps(dict(run="123", loader="changed")))
+    with pytest.raises(SystemExit, match="approved settings"):
+        recover_chain(cfg, "456", latest, tmp_path, fetch)
+    link.write_text(json.dumps(dict(run="456", loader="next loader")))
+    with pytest.raises(SystemExit, match="Invalid gateway recovery history"):
+        recover_chain(cfg, "456", latest, tmp_path, fetch)
+
+
+def test_saved_release_requires_exact_original_owner_approval(tmp_path, monkeypatch):
+    from scripts import capture_gateway as capture
+
+    cfg = dict(reviewer="owner", repository="owner/repo")
+    bundle = {"run": "123", "target": "original"}
+    folder = tmp_path / "release-123"
+    folder.mkdir()
+    saved = folder / "release.json"
+    saved.write_text(json.dumps(bundle))
+    review = dict(
+        state="approved",
+        user={"id": 42},
+        comment="approve " + digest(bundle),
+        environments=[{"name": "knownfaces-production"}],
+    )
+    monkeypatch.setattr(
+        capture,
+        "github_api",
+        lambda path: {"id": 42} if path == "users/owner" else [review],
+    )
+    monkeypatch.setattr(
+        capture, "command", lambda *a: pytest.fail("Locally retained bundle available")
+    )
+    assert capture.approved_bundle(cfg, "123", tmp_path) == bundle
+    saved.write_text(json.dumps(dict(bundle, target="other")))
+    with pytest.raises(SystemExit, match="verify the approval"):
+        capture.approved_bundle(cfg, "123", tmp_path)
