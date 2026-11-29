@@ -667,7 +667,7 @@ def test_recover_only_matching_previously_approved_gateway(tmp_path):
     )
     bundles = {"123": prior, "456": successor}
 
-    def fetch(config, rid):
+    def fetch(config, rid, directory):
         return bundles[rid]
 
     assert recover_chain(cfg, "456", latest, tmp_path, fetch) == record
@@ -677,3 +677,32 @@ def test_recover_only_matching_previously_approved_gateway(tmp_path):
     link.write_text(json.dumps(dict(run="456", loader="next loader")))
     with pytest.raises(SystemExit, match="Invalid gateway recovery history"):
         recover_chain(cfg, "456", latest, tmp_path, fetch)
+
+
+def test_saved_release_requires_exact_original_owner_approval(tmp_path, monkeypatch):
+    from scripts import capture_gateway as capture
+
+    cfg = dict(reviewer="owner", repository="owner/repo")
+    bundle = {"run": "123", "target": "original"}
+    folder = tmp_path / "release-123"
+    folder.mkdir()
+    saved = folder / "release.json"
+    saved.write_text(json.dumps(bundle))
+    review = dict(
+        state="approved",
+        user={"id": 42},
+        comment="approve " + digest(bundle),
+        environments=[{"name": "knownfaces-production"}],
+    )
+    monkeypatch.setattr(
+        capture,
+        "github_api",
+        lambda path: {"id": 42} if path == "users/owner" else [review],
+    )
+    monkeypatch.setattr(
+        capture, "command", lambda *a: pytest.fail("Locally retained bundle available")
+    )
+    assert capture.approved_bundle(cfg, "123", tmp_path) == bundle
+    saved.write_text(json.dumps(dict(bundle, target="other")))
+    with pytest.raises(SystemExit, match="verify the approval"):
+        capture.approved_bundle(cfg, "123", tmp_path)

@@ -584,6 +584,7 @@ def main():
         cli.error("Private configuration differs from approved ARM target")
     private = cpath.parent / ("release-" + args.run)
     private.mkdir(mode=0o700, exist_ok=False)
+    (private / "release.json").write_text(json.dumps(bundle), encoding="utf8")
     workstation_ssh(args.connection, private)
     private_steps(bundle, args.digest, cpath, cfg, private, env, args.recover_from)
     print(

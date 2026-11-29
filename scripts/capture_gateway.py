@@ -69,25 +69,29 @@ def recovery_record(c, run_id, settings, record, prior):
     return record
 
 
-def approved_bundle(c, rid):
+def approved_bundle(c, rid, directory):
     if not re.fullmatch("[0-9]+", rid):
         raise SystemExit("Expected a prior run ID")
-    with tempfile.TemporaryDirectory() as directory:
-        command(
-            [
-                "gh",
-                "run",
-                "download",
-                rid,
-                "--repo",
-                c["repository"],
-                "-n",
-                "reviewed-release",
-                "-D",
-                directory,
-            ]
-        )
-        prior = json.loads((Path(directory) / "release.json").read_bytes())
+    saved = directory / ("release-" + rid) / "release.json"
+    if saved.is_file():
+        prior = json.loads(saved.read_bytes())
+    else:
+        with tempfile.TemporaryDirectory() as download:
+            command(
+                [
+                    "gh",
+                    "run",
+                    "download",
+                    rid,
+                    "--repo",
+                    c["repository"],
+                    "-n",
+                    "reviewed-release",
+                    "-D",
+                    download,
+                ]
+            )
+            prior = json.loads((Path(download) / "release.json").read_bytes())
     owner = github_api("users/" + c["reviewer"])["id"]
     reviews = github_api(f"repos/{c['repository']}/actions/runs/{rid}/approvals")
     if not any(
@@ -98,6 +102,9 @@ def approved_bundle(c, rid):
         for r in reviews
     ):
         raise SystemExit("Could not verify the approval for the prior recovery record")
+    if not saved.exists():
+        with saved.open("x", encoding="utf8") as handle:
+            json.dump(prior, handle)
     return prior
 
 
@@ -109,7 +116,7 @@ def recover_chain(c, rid, settings, directory, fetch):
             raise SystemExit("Invalid gateway recovery history")
         seen.add(rid)
         if prior is None:
-            prior = fetch(c, rid)
+            prior = fetch(c, rid, directory)
         verify_blocked(c, rid, settings, prior)
         folder = directory / ("release-" + rid)
         provenance = folder / "gateway-recovery.json"
@@ -120,7 +127,7 @@ def recover_chain(c, rid, settings, directory, fetch):
         rid = link["run"]
         if not isinstance(rid, str) or not re.fullmatch("[0-9]+", rid) or rid in seen:
             raise SystemExit("Invalid gateway recovery history")
-        predecessor = fetch(c, rid)
+        predecessor = fetch(c, rid, directory)
         previous = predecessor["blocked"]
         settings = with_package(
             settings,
