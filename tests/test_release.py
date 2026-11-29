@@ -8,6 +8,7 @@ import pytest
 from scripts.azure_release import digest, inspect_plan, require_review
 from scripts.package_gateway import package
 from scripts.publish_gateway import publish
+from scripts.release_identity_gate import check as check_identity_gate
 
 GROUP = "/subscriptions/00000000-0000-4000-8000-000000000001/resourceGroups/fixture"
 INPUT = {
@@ -284,3 +285,61 @@ def test_identity_preflight_only_calls_public_gets(monkeypatch):
     ):
         with pytest.raises(SystemExit):
             release.checked_settings("abc", json.dumps(evidence | changed))
+
+
+@pytest.mark.parametrize(
+    "state,case,denial",
+    [
+        ("blocked", "no-run", None),
+        ("production-blocked", "success", None),
+        ("production-blocked", "no-run", "identity_run"),
+        ("production-blocked", "missing-preview", "preview"),
+        ("production-blocked", "skipped-apply", "apply"),
+        ("production-blocked", "wrong-sha", "commit"),
+        ("production-blocked", "wrong-branch", "main"),
+        ("production-blocked", "tampered-state", "digest"),
+    ],
+)
+def test_publish_identity_gate_uses_reviewed_state(state, case, denial):
+    sha = "1" * 40
+    manifest = {"state": state, "commit": sha}
+    env = dict(
+        OPERATION="publish-gateway",
+        GITHUB_SHA=sha,
+        GITHUB_REPOSITORY="owner/repo",
+        APPROVED_DIGEST=digest(manifest),
+        IDENTITY_RUN="" if case == "no-run" else "123",
+    )
+    if case == "tampered-state":
+        manifest["state"] = "blocked"
+
+    def api(path):
+        assert case not in {"no-run", "tampered-state"}
+        root = "repos/owner/repo/actions/runs/123"
+        if path == root:
+            return dict(
+                event="workflow_dispatch",
+                path=".github/workflows/azure.yml",
+                head_sha="2" * 40 if case == "wrong-sha" else sha,
+                head_branch="release" if case == "wrong-branch" else "main",
+                conclusion="success",
+            )
+        assert path.startswith(root + "/jobs?")
+        return {
+            "jobs": [
+                {
+                    "name": f"read-only production preflight ({role})",
+                    "conclusion": "skipped"
+                    if (role, case) == ("apply", "skipped-apply")
+                    else "success",
+                }
+                for role in ("preview", "apply")
+                if (role, case) != ("preview", "missing-preview")
+            ]
+        }
+
+    if denial:
+        with pytest.raises(SystemExit, match=denial):
+            check_identity_gate(manifest, env, api)
+    else:
+        check_identity_gate(manifest, env, api)

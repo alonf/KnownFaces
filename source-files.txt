@@ -97,6 +97,7 @@ scripts/fixtures.py
 scripts/install-bicep.sh
 scripts/package_gateway.py
 scripts/publish_gateway.py
+scripts/release_identity_gate.py
 scripts/source_review.py
 source-files.txt
 tests/check-remote-edge.sh

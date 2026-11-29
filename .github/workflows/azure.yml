@@ -132,13 +132,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REVIEW_RUN" |
             jq -e --arg sha "$GITHUB_SHA" '.event=="workflow_dispatch" and .path==".github/workflows/azure.yml" and .head_branch=="main" and .head_sha==$sha and .conclusion=="success"' >/dev/null
           gh run download "$REVIEW_RUN" -n reviewed-plan -D "$RUNNER_TEMP/reviewed"
-          if [[ "$OPERATION" == block-production || "$OPERATION" == activate-production ]]; then
-            [[ "$IDENTITY_RUN" =~ ^[0-9]+$ ]]
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$IDENTITY_RUN" |
-              jq -e --arg sha "$GITHUB_SHA" '.event=="workflow_dispatch" and .path==".github/workflows/azure.yml" and .head_branch=="main" and .head_sha==$sha and .conclusion=="success"' >/dev/null
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$IDENTITY_RUN/jobs" |
-              jq -e '[.jobs[] | select(.conclusion=="success") | .name] | contains(["read-only production preflight (preview)", "read-only production preflight (apply)"])' >/dev/null
-          fi
+          python3 -m scripts.release_identity_gate "$RUNNER_TEMP/reviewed/review.json"
       - run: bash scripts/install-bicep.sh
       - uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
         with:
