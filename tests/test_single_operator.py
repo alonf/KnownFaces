@@ -597,8 +597,8 @@ def test_cutover_uses_github_verified_immutable_repository_subject():
             repository_subject("owner/test", api)
 
 
-def test_recover_only_matching_previously_approved_gateway():
-    from scripts.capture_gateway import recovery_record
+def test_recover_only_matching_previously_approved_gateway(tmp_path):
+    from scripts.capture_gateway import recovery_record, recover_chain, with_package
 
     cfg = dict(subscription="sub", resourceGroup="group", siteName="site")
     base = "https://kf123456789abcd.blob.core.windows.net/gateway/"
@@ -646,3 +646,34 @@ def test_recover_only_matching_previously_approved_gateway():
     ]:
         with pytest.raises(SystemExit):
             recovery_record(cfg, "123", live, saved, bundle)
+
+    original = tmp_path / "release-123"
+    original.mkdir()
+    (original / "gateway-before.json").write_text(json.dumps(record))
+    retry = tmp_path / "release-456"
+    retry.mkdir()
+    link = retry / "gateway-recovery.json"
+    link.write_text(json.dumps(dict(run="123", loader=current["KF_PACKAGE_LOADER"])))
+    latest = with_package(current, "blocked", "e" * 64, "f" * 64, "next loader")
+    successor = dict(
+        prior,
+        run="456",
+        blocked=dict(
+            prior["blocked"],
+            package_sha="e" * 64,
+            gateway_sha="f" * 64,
+            previous_settings_sha=digest(current),
+        ),
+    )
+    bundles = {"123": prior, "456": successor}
+
+    def fetch(config, rid):
+        return bundles[rid]
+
+    assert recover_chain(cfg, "456", latest, tmp_path, fetch) == record
+    link.write_text(json.dumps(dict(run="123", loader="changed")))
+    with pytest.raises(SystemExit, match="approved settings"):
+        recover_chain(cfg, "456", latest, tmp_path, fetch)
+    link.write_text(json.dumps(dict(run="456", loader="next loader")))
+    with pytest.raises(SystemExit, match="Invalid gateway recovery history"):
+        recover_chain(cfg, "456", latest, tmp_path, fetch)

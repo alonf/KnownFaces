@@ -12,7 +12,7 @@ from scripts.bootstrap_infra import azure, config, command
 from scripts.release_identity_gate import github_api
 
 
-def recovery_record(c, run_id, settings, record, prior):
+def verify_blocked(c, run_id, settings, prior):
     target = f"/subscriptions/{c['subscription']}/resourceGroups/{c['resourceGroup']}/providers/Microsoft.Web/sites/{c['siteName']}".lower()
     if (
         prior["run"] != run_id
@@ -33,27 +33,107 @@ def recovery_record(c, run_id, settings, record, prior):
         or url.fragment
     ):
         raise SystemExit("Live blocked site differs from prior release")
+
+
+def with_package(settings, mode, package, gateway, loader):
+    url = urlsplit(settings["KF_PACKAGE_URL"])
+    return dict(
+        settings,
+        KF_EDGE_STATE=mode,
+        KF_PACKAGE_SHA=package,
+        KF_GATEWAY_SHA=gateway,
+        KF_PACKAGE_LOADER=loader,
+        KF_PACKAGE_URL=url._replace(path="/gateway/" + package + ".zip").geturl(),
+    )
+
+
+def recovery_record(c, run_id, settings, record, prior):
+    verify_blocked(c, run_id, settings, prior)
     if (record["site"], record["subscription"], record["resourceGroup"]) != (
         c["siteName"],
         c["subscription"],
         c["resourceGroup"],
     ) or record["edgeState"] not in {"synthetic", "production"}:
         raise SystemExit("Invalid active rollback record")
-    original = dict(
+    original = with_package(
         settings,
-        KF_EDGE_STATE=record["edgeState"],
-        KF_PACKAGE_SHA=record["packageSha"],
-        KF_GATEWAY_SHA=record["gatewaySha"],
-        KF_PACKAGE_LOADER=record["loaderBase64"],
-        KF_PACKAGE_URL=url._replace(
-            path="/gateway/" + record["packageSha"] + ".zip"
-        ).geturl(),
+        record["edgeState"],
+        record["packageSha"],
+        record["gatewaySha"],
+        record["loaderBase64"],
     )
-    if digest(original) != blocked["previous_settings_sha"]:
+    if digest(original) != prior["blocked"]["previous_settings_sha"]:
         raise SystemExit(
             "Saved active gateway differs from the previously approved baseline"
         )
     return record
+
+
+def approved_bundle(c, rid):
+    if not re.fullmatch("[0-9]+", rid):
+        raise SystemExit("Expected a prior run ID")
+    with tempfile.TemporaryDirectory() as directory:
+        command(
+            [
+                "gh",
+                "run",
+                "download",
+                rid,
+                "--repo",
+                c["repository"],
+                "-n",
+                "reviewed-release",
+                "-D",
+                directory,
+            ]
+        )
+        prior = json.loads((Path(directory) / "release.json").read_bytes())
+    owner = github_api("users/" + c["reviewer"])["id"]
+    reviews = github_api(f"repos/{c['repository']}/actions/runs/{rid}/approvals")
+    if not any(
+        r["state"] == "approved"
+        and r["user"]["id"] == owner
+        and r.get("comment") == "approve " + digest(prior)
+        and any(e["name"] == "knownfaces-production" for e in r["environments"])
+        for r in reviews
+    ):
+        raise SystemExit("Could not verify the approval for the prior recovery record")
+    return prior
+
+
+def recover_chain(c, rid, settings, directory, fetch):
+    seen = set()
+    prior = None
+    while True:
+        if not isinstance(rid, str) or not re.fullmatch("[0-9]+", rid) or rid in seen:
+            raise SystemExit("Invalid gateway recovery history")
+        seen.add(rid)
+        if prior is None:
+            prior = fetch(c, rid)
+        verify_blocked(c, rid, settings, prior)
+        folder = directory / ("release-" + rid)
+        provenance = folder / "gateway-recovery.json"
+        if not provenance.exists():
+            record = json.loads((folder / "gateway-before.json").read_bytes())
+            return recovery_record(c, rid, settings, record, prior)
+        link = json.loads(provenance.read_bytes())
+        rid = link["run"]
+        if not isinstance(rid, str) or not re.fullmatch("[0-9]+", rid) or rid in seen:
+            raise SystemExit("Invalid gateway recovery history")
+        predecessor = fetch(c, rid)
+        previous = predecessor["blocked"]
+        settings = with_package(
+            settings,
+            "blocked",
+            previous["package_sha"],
+            previous["gateway_sha"],
+            link["loader"],
+        )
+        if digest(settings) != prior["blocked"]["previous_settings_sha"]:
+            raise SystemExit(
+                "Gateway recovery history does not match the approved settings"
+            )
+        prior = predecessor
 
 
 def main():
@@ -81,41 +161,17 @@ def main():
         )
     }
     if args.recover_from:
-        rid = args.recover_from
-        if not re.fullmatch("[0-9]+", rid):
-            cli.error("Expected a prior run ID")
-        with tempfile.TemporaryDirectory() as directory:
-            command(
-                [
-                    "gh",
-                    "run",
-                    "download",
-                    rid,
-                    "--repo",
-                    c["repository"],
-                    "-n",
-                    "reviewed-release",
-                    "-D",
-                    directory,
-                ]
-            )
-            prior = json.loads((Path(directory) / "release.json").read_bytes())
-        owner = github_api("users/" + c["reviewer"])["id"]
-        reviews = github_api(f"repos/{c['repository']}/actions/runs/{rid}/approvals")
-        if not any(
-            r["state"] == "approved"
-            and r["user"]["id"] == owner
-            and r.get("comment") == "approve " + digest(prior)
-            and any(e["name"] == "knownfaces-production" for e in r["environments"])
-            for r in reviews
-        ):
-            cli.error("Could not verify the approval for the prior recovery record")
-        local = (
-            args.config.resolve().parent / ("release-" + rid) / "gateway-before.json"
+        directory = args.config.resolve().parent
+        record = recover_chain(
+            c, args.recover_from, settings, directory, approved_bundle
         )
-        record = recovery_record(
-            c, rid, settings, json.loads(local.read_bytes()), prior
-        )
+        # Keep the rollback file compatible with the existing rollback command.
+        # A later recovery can reconstruct this exact pre-block state without saving all settings.
+        provenance = dict(run=args.recover_from, loader=settings["KF_PACKAGE_LOADER"])
+        with args.output.with_name("gateway-recovery.json").open(
+            "x", encoding="utf8"
+        ) as handle:
+            json.dump(provenance, handle)
     else:
         if settings.get("KF_EDGE_STATE") not in {"synthetic", "production"}:
             cli.error("Capture the active gateway baseline before blocking ingress")
