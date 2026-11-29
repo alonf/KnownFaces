@@ -46,6 +46,39 @@ def publish_target_state(subscription, group, site, targets):
     raise SystemExit("Publisher destination is outside the configured targets")
 
 
+DEPLOY_JOB = "Deploy approved production release"
+IDENTITY_STEPS = (
+    "Verify owner approval",
+    "Validate apply identity",
+    "Validate publisher identity",
+)
+
+
+def steps_succeeded(jobs, names):
+    """Check completed steps within the unique, still-running protected deployment job."""
+    writers = [j for j in jobs if j["name"] == DEPLOY_JOB]
+    if not writers or (
+        len(writers) == 1
+        and writers[0]["status"] in {"queued", "waiting", "pending", "requested"}
+    ):
+        return False
+    if len(writers) != 1 or writers[0]["status"] != "in_progress":
+        raise SystemExit("Expected one active protected deployment job")
+    for name in names:
+        steps = [step for step in writers[0]["steps"] if step["name"] == name]
+        if len(steps) > 1 or any(
+            s["conclusion"] not in (None, "success") for s in steps
+        ):
+            raise SystemExit(f"Required release step failed or was skipped: {name}")
+        if (
+            not steps
+            or steps[0]["status"] != "completed"
+            or steps[0]["conclusion"] != "success"
+        ):
+            return False
+    return True
+
+
 def check(manifest, env, api):
     sha = env["GITHUB_SHA"]
     if digest(manifest) != env["APPROVED_DIGEST"] or manifest.get("commit") != sha:
@@ -83,12 +116,29 @@ def check(manifest, env, api):
         head_sha=sha,
         conclusion="success",
     )
+    # A single release checks its own completed jobs before publication.
+    same_run = (
+        run_id == env.get("GITHUB_RUN_ID")
+        and run.get("path") == ".github/workflows/production.yml"
+    )
+    if same_run:
+        if (
+            env.get("GITHUB_RUN_ATTEMPT") != "1"
+            or run.get("run_attempt") != 1
+            or run.get("status") != "in_progress"
+        ):
+            raise SystemExit("Dispatch a new production release for a new review")
+        expected.update(path=".github/workflows/production.yml", conclusion=None)
     if any(run.get(key) != value for key, value in expected.items()):
         raise SystemExit(
             "Identity run must have succeeded on the exact protected main commit"
         )
     jobs = api(path + "/jobs?filter=latest&per_page=100")["jobs"]
-    for identity in ("preview", "apply"):
+    if same_run and not steps_succeeded(jobs, IDENTITY_STEPS):
+        raise SystemExit(
+            "Protected approval and identity checks must complete before publication"
+        )
+    for identity in ("preview",) if same_run else ("preview", "apply"):
         name = f"read-only production preflight ({identity})"
         matching = [job for job in jobs if job["name"] == name]
         if len(matching) != 1 or matching[0]["conclusion"] != "success":

@@ -1,0 +1,73 @@
+# Release from protected main
+
+One owner dispatches and approves the release. GitHub-hosted jobs handle Azure. An outbound command on the trusted workstation handles the private steps. Allow a maintenance window from the ingress block through activation. The local gallery service continues to use its existing Docker volume.
+
+## What to click
+
+1. Complete the separately reviewed [GitHub settings change](single-operator-settings.md). Open **Actions → KnownFaces production release → Run workflow**. Select **main**. For the first upgrade from `42f7523`, select **migration**. For later releases select **routine**. Leave **baseline** blank in normal use. Click **Run workflow**.
+2. Open the run **Summary**. Check the full SHA against the reviewed main commit and compare the ARM resource ID with your private `KF_PUBLISH_TARGETS.production`. Check both the ZIP package hash and the expected running gateway SHA-256, existing-settings fingerprint, sanitized blocked-stage Azure what-if and exact activation switches. Migration also displays the proposed directory diff. The reviewed transition adds labeling to the owner’s existing read, intake and recognition grant. It adds the browser photo-view scope and dedicated SPA. The migration compares both the diff and its full Graph-state fingerprint with the previously reviewed live preview. [Reviewed Entra migration](https://github.com/alonf/KnownFaces/pull/3) Enrollment stays disabled.
+3. Copy the run ID, release SHA and manifest digest. Click **Review deployments → knownfaces-production**, paste the full `approve <digest>` line into the comment, and select **Approve and deploy**. You may approve your own dispatch. An edited digest, different owner, moved main or rerun attempt fails the gate. The single **Deploy approved production release** job runs in this environment. Its approved OIDC subject is the sole GitHub subject Azure accepts for either writer. The apply identity repeats the what-if with ARM permission validation. The publisher proves it can reach the pinned package destination.
+4. Run the workstation command below while this run is active. Watch **backup → block → publish → home → activate**. A failed or absent workstation receipt stops the next stage. Each receipt wait is bounded to one hour. The same job checks a fresh activation what-if, reapplies its digest check, opens the site, then probes public discovery, MCP authentication, the browser entry, anonymous image and metadata denial, and closed admin routes. Each successful discovery, sign-in entry and authentication-denial probe must report the approved gateway code SHA-256 in `X-KnownFaces-Gateway-SHA256`. The gateway calculates it at startup from the loaded module. The package hash separately identifies the uploaded ZIP.
+
+## What to run on the trusted workstation
+
+Use PowerShell 7 and the existing operator sessions for GitHub and Azure. The workspace needs Git, OpenSSH, the Azure and GitHub CLIs, and a Python environment with the KnownFaces requirements. The Hyper-V connection record must come from the trusted host. The command builds a private SSH configuration from its address and pinned host key. The guest SSH key remains on the workstation or in its local SSH agent.
+
+From the public source checkout, after approval, run the following. Enter the three values copied from the **same** run.
+
+```powershell
+$run = Read-Host 'Approved Actions run ID'
+$sha = Read-Host 'Approved full main commit SHA'
+$digest = Read-Host 'Approved manifest digest'
+$cfg = Join-Path $env:LOCALAPPDATA 'KnownFaces-Operator/operator.json'
+$conn = 'C:\Temp\knownfaces-connection.json'
+git fetch origin main
+if ($LASTEXITCODE -ne 0 -or (git rev-parse origin/main) -ne $sha) { throw 'Reviewed main SHA differs' }
+git switch --detach $sha
+if ($LASTEXITCODE -ne 0) { throw 'Cannot select the reviewed checkout' }
+python -m scripts.production_operator --config $cfg --connection $conn --run $run --digest $digest
+if ($LASTEXITCODE -ne 0) { throw 'Check the run and the private recovery record before continuing' }
+```
+
+The command verifies your account, the exact checkout, run, owner approval, target and both completed identity checks. It checks the publisher’s container-scoped grant through the existing operator account. Migration compares fresh Graph reads with the displayed diff and checks the installed home baseline. Effective App Service settings and diagnostics are inspected privately and compared with the approved fingerprint and revision. A mismatch stops before backup.
+
+It then saves the installed policy, home SHA and gateway baseline privately and takes an integrity-checked SQLite backup on the guest. Only after this succeeds does GitHub block ingress and publish and verify the immutable package. During migration the workstation checks the blocked site, revalidates the original Graph digest, applies the reviewed access changes, updates the container and installs the compatible policy. During a routine release it updates the home image with the existing policy and makes zero Graph calls.
+
+Before reporting success, the workstation checks the running images and health, the exact installed SHA, the original volume and the policy mounted by both services. It repeats the blocked-site check. The two receipts are commit statuses attributed to the operator and bound to the run, SHA, stage and approval digest. Only the sanitized settings/revision hashes go to GitHub. The public workflow can read receipts. It has no path to initiate a workstation command. [GitHub commit statuses](https://docs.github.com/en/rest/commits/statuses)
+
+Save the successful run URL and its `effective-baseline` artifact privately. The next release normally obtains the previous successful release’s fingerprint automatically. If the artifact has expired or the site was deliberately rolled back, use the fingerprint from the independently verified recovery record in the **baseline** dispatch field. It appears in the plan and is checked again against the live site.
+
+## If a release stops
+
+- **Before backup or blocking:** inspect the first failed job. For OIDC failures check the named environment subject, client and target values. For permission validation failures inspect that identity’s existing assignments. For a directory mismatch, compare the private `graph-before.json` against the displayed migration diff. Correct and review the expected migration if necessary. Dispatch a new run with the corrected plan. An approval never transfers between runs.
+- **After blocking:** leave the site closed. The workstation record is next to `operator.json` in `release-<run-id>`. The guest backup is in `/var/backups/knownfaces/<run-id>/`. For a failed or partial directory change, use a fresh Graph preview against `policy-before.json` and compare the remaining changes with `graph-before.json`. Recover through a newly reviewed plan. Do not retry a stale Graph digest.
+- **If activation, its public checks, or the later phone access checks fail:** check the live public-access setting. A missing or different running fingerprint fails the release even when the routes respond correctly. The workflow disables public ingress on a failed smoke check. Compare the run’s approved package and code hashes with the deployed package configuration before starting a fresh reviewed run. When the workflow cannot confirm closure, including after a hard cancellation, run the following from the authorized workstation. Verify the resource ID against the approved target before running the update.
+
+```powershell
+$c = Get-Content -Raw -LiteralPath $cfg | ConvertFrom-Json
+$siteId = "/subscriptions/$($c.subscription)/resourceGroups/$($c.resourceGroup)/providers/Microsoft.Web/sites/$($c.siteName)"
+az resource update --ids $siteId --set properties.publicNetworkAccess=Disabled --only-show-errors -o none
+if ($LASTEXITCODE -ne 0 -or (az resource show --ids $siteId --query properties.publicNetworkAccess -o tsv) -ne 'Disabled') { throw 'Public ingress closure unconfirmed' }
+```
+
+For a home rollback with the new image installed, restore the old policy **first**, then its compatible image. Inspect the installed commit on the guest and use that SHA for the Policy action.
+
+```powershell
+$record = Join-Path (Split-Path $cfg) "release-$run"
+$sshConfig = Join-Path $record 'ssh_config'
+$oldSha = (Get-Content -Raw (Join-Path $record 'home-before.json') | ConvertFrom-Json).commit
+$user = (Get-Content -Raw $conn | ConvertFrom-Json).user
+$current = (ssh -F $sshConfig knownfaces-release 'sudo -n cat /opt/knownfaces-home/current/commit').Trim()
+if ($LASTEXITCODE -ne 0 -or $current -notmatch '^[0-9a-f]{40}$') { throw 'Unknown installed commit' }
+$guest = @{Mode='Existing'; SshHost='knownfaces-release'; SshConfigFile=$sshConfig; SshUser=$user; Apply=$true}
+if ($current -eq $sha) {
+    & ./infra/home/Deploy-KnownFaces.ps1 @guest -Action Policy -Release $current -PolicyPath (Join-Path $record 'policy-before.json')
+    & ./infra/home/Deploy-KnownFaces.ps1 @guest -Action Update -Release $oldSha
+} elseif ($current -ne $oldSha) { throw 'Unexpected guest release. Leave ingress blocked.' }
+```
+
+Use `gateway-before.json` for the [reviewed gateway and grant rollback](production-photo-release.md#rollback-without-deleting-gallery-data). Keep the gallery volume attached. Restore the database only for separately verified corruption. Apply the gallery retention policy to private backups.
+
+## Production acceptance
+
+After a successful approved deployment, refresh the actual ChatGPT connector. Submit a synthetic photo twice and compare snapshot and observation IDs. Open its exact link on the owner’s phone with Wi-Fi and VPN off. Verify signed-out and signed-in unauthorized requests for **both metadata and image** are denied. Only after these pass, submit one separately approved Ring still through the agent. An approved label must leave enrollment unchanged. Record these results separately from CI and the automated HTTPS probes.

@@ -1,5 +1,7 @@
 # Deploy KnownFaces
 
+For an existing installation with single-operator mode enabled, follow the [production Actions runbook](single-operator-release.md). The procedures below cover bootstrap, legacy releases and recovery.
+
 GitHub Actions deploys the Linux B1 HTTPS gateway and Azure Relay. An Ubuntu x86-64 guest at home runs Docker. The guest holds the gallery, local UI, dedicated OAuth MCP service and Relay listener. The host launcher supports the trusted SSH configuration of an existing Ring MCP guest and a separate Hyper-V guest. The dedicated path uses the Ring project's MIT-licensed qcow2 converter, a Generation 2 Hyper-V VM, Secure Boot and a NoCloud seed. On first shutdown the host reads the guest's public SSH key directly from the seed disk, detaches it and pins that key for SSH. Ring services, credentials and Docker volumes are outside the KnownFaces project.
 
 ## Deployment inputs

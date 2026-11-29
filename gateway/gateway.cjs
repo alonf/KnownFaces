@@ -1,6 +1,9 @@
 'use strict';
 const http = require('node:http');
 
+const gatewaySha = require('node:crypto').createHash('sha256')
+  .update(require('node:fs').readFileSync(__filename)).digest('hex');
+
 const methods = new Map([
   ['/mcp', new Set(['GET', 'POST', 'DELETE'])],
   ['/.well-known/oauth-protected-resource', new Set(['GET'])],
@@ -30,6 +33,7 @@ function gateway(host, active, connect = http.request, reviewEnabled = false) {
       res.writeHead(404).end();
       return;
     }
+    if (reviewEnabled) res.setHeader('x-knownfaces-gateway-sha256', gatewaySha);
     // Use a DNS name so App Service can select the Hybrid Connection. No input selects the target.
     const upstream = connect({
       hostname: 'knownfaces-mcp.invalid', port: 8094, method: req.method, path: req.url,
