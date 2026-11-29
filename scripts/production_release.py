@@ -249,7 +249,7 @@ def verify_gate(env, api):
         raise SystemExit("The owner gate must restrict deployment to main")
 
 
-def verify_edge(site, gateway_sha):
+def verify_edge(site, gateway_sha, *, attempts=10):
     # Never follow redirects, retain photos, or send tokens during a public smoke test.
     if not re.fullmatch("[0-9a-f]{64}", gateway_sha):
         raise SystemExit("Invalid approved gateway fingerprint")
@@ -265,7 +265,7 @@ def verify_edge(site, gateway_sha):
         ("POST", "/v1/snapshots", 404),
         ("GET", "/media/image", 404),
     ]:
-        for attempt in range(10):
+        for attempt in range(attempts):
             conn = http.client.HTTPSConnection(host, timeout=10)
             try:
                 conn.request(method, path)
@@ -296,7 +296,7 @@ def verify_edge(site, gateway_sha):
                     )
             finally:
                 conn.close()
-            if attempt == 9:
+            if attempt + 1 == attempts:
                 raise SystemExit("Gateway did not become ready")
             time.sleep(4)
 

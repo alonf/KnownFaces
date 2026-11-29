@@ -8,8 +8,20 @@ from zipfile import ZipFile, ZipInfo
 SOURCE = Path(__file__).resolve().parents[1] / "gateway/gateway.cjs"
 
 
-def package():
-    code = SOURCE.read_bytes().replace(b"\r\n", b"\n")
+def package(revision=None, source=None):
+    code = (source if source is not None else SOURCE.read_bytes()).replace(
+        b"\r\n", b"\n"
+    )
+    import re
+    import subprocess
+
+    if revision is None:
+        revision = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True
+        ).strip()
+    if not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("Invalid release SHA")
+    code = ("// KnownFaces release " + revision + "\n").encode() + code
     stream = BytesIO()
     with ZipFile(stream, "w") as archive:
         entry = ZipInfo("gateway.cjs", (1980, 1, 1, 0, 0, 0))

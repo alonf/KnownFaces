@@ -12,6 +12,7 @@ COPY knownfaces/__init__.py knownfaces/models.py ./knownfaces/
 RUN python -m knownfaces.models
 RUN useradd --uid 10001 --create-home knownfaces && mkdir /data && chown knownfaces /data
 COPY knownfaces/ ./knownfaces/
+COPY LICENSE /usr/share/licenses/knownfaces/LICENSE
 COPY --from=browser /browser/node_modules/@azure/msal-browser/lib/msal-browser.min.js ./knownfaces/static/msal-browser.min.js
 COPY --from=browser /browser/node_modules/@azure/msal-browser/LICENSE /usr/share/licenses/msal-browser/LICENSE
 USER knownfaces

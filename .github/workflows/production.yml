@@ -5,8 +5,8 @@ on:
       mode:
         type: choice
         description: Release type
-        options: [routine, migration]
-        default: routine
+        options: [migration, reviewed-update]
+        default: migration
         required: true
       baseline:
         type: string
@@ -37,7 +37,7 @@ jobs:
       EXPECTED_CLIENT: ${{ secrets.AZURE_CLIENT_ID }}
       KF_BASELINE_OVERRIDE: ${{ inputs.baseline }}
       KF_INITIAL_BASELINE: ${{ vars.KF_OPERATOR_CHECK }}
-      RELEASE_MODE: ${{ inputs.mode }}
+      RELEASE_MODE: ${{ inputs.mode == 'reviewed-update' && 'routine' || 'migration' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: { persist-credentials: false }
