@@ -1,7 +1,11 @@
 """Home-only original photos, per-photo observations and consented references."""
 
 import asyncio
+import base64
 import hashlib
+import hmac
+import re
+import secrets
 import sqlite3
 import json
 from datetime import UTC, datetime, timedelta
@@ -45,6 +49,9 @@ CREATE TABLE IF NOT EXISTS photo_edits (
  name TEXT, person TEXT, UNIQUE(snapshot,request_id));
 CREATE INDEX IF NOT EXISTS photo_edits_target ON photo_edits(snapshot,target);
 CREATE INDEX IF NOT EXISTS photo_review_recent ON ring_photos(owner,captured DESC,id DESC);
+CREATE TABLE IF NOT EXISTS photo_cursor_key (singleton INTEGER PRIMARY KEY CHECK(singleton=1), key BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS photo_page_handles (
+ handle TEXT PRIMARY KEY, cursor TEXT NOT NULL UNIQUE, expires TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS photo_migrations (name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS ring_alerts (
  owner TEXT NOT NULL, location TEXT NOT NULL, camera TEXT NOT NULL, event TEXT NOT NULL, at TEXT NOT NULL,
@@ -112,6 +119,63 @@ def contains(body, face):
     x, y, w, h = body
     fx, fy, fw, fh = face
     return x <= fx + fw / 2 < x + w and y <= fy + fh / 2 < y + h
+
+
+def reconcile_manual(manual, detected):
+    """Keep the owner's original region and journal only for an unambiguous detection."""
+    candidates = [[] for _ in manual]
+    claimants = [0] * len(detected)
+    for i, item in enumerate(manual):
+        x, y, w, h = item["box"]
+        for j, region in enumerate(detected):
+            dx, dy, dw, dh = region["box"]
+            intersection = max(0, min(x + w, dx + dw) - max(x, dx)) * max(
+                0, min(y + h, dy + dh) - max(y, dy)
+            )
+            union = w * h + dw * dh - intersection
+            iou = intersection / union if union > 0 else 0
+            # Count plausible competitors on both sides before accepting a strong match.
+            if iou >= 0.5:
+                candidates[i].append((j, iou >= 2 / 3))
+                claimants[j] += 1
+
+    merged = set()
+    for item, matches in zip(manual, candidates):
+        if len(matches) == 1:
+            j, strong = matches[0]
+            if strong and claimants[j] == 1:
+                item["faceId"] = detected[j]["faceId"]
+                item["revision"] += 1
+                merged.add(j)
+    return [region for j, region in enumerate(detected) if j not in merged] + manual
+
+
+# 32-byte canonical UTC timestamp, 16 UUID bytes and a SHA-256 MAC, unpadded.
+CURSOR_PATH = r"v1_[A-Za-z0-9_-]{107}"
+
+
+def cursor_mac(key, actor, section, position):
+    context = f"photo-review/v1/{actor}/{section}/".encode()
+    return hmac.digest(key, context + position, "sha256")
+
+
+def page_cursor(key, actor, section, last):
+    position = last["capturedAt"].encode("ascii") + UUID(last["snapshotId"]).bytes
+    packed = position + cursor_mac(key, actor, section, position)
+    return "v1_" + base64.urlsafe_b64encode(packed).rstrip(b"=").decode()
+
+
+def page_position(key, actor, section, cursor):
+    if not re.fullmatch(CURSOR_PATH, cursor):
+        raise ValueError("Invalid review cursor")
+    encoded = cursor[3:].encode("ascii")
+    packed = base64.urlsafe_b64decode(encoded + b"=")
+    position, signature = packed[:-32], packed[-32:]
+    if not hmac.compare_digest(
+        signature, cursor_mac(key, actor, section, position)
+    ) or (base64.urlsafe_b64encode(packed).rstrip(b"=") != encoded):
+        raise ValueError("Invalid review cursor")
+    return position[:32].decode("ascii"), str(UUID(bytes=position[32:]))
 
 
 def observation(box, source):
@@ -316,6 +380,13 @@ async def retention_loop(store):
                 return
             db.execute("PRAGMA secure_delete=ON")
             db.execute("DELETE FROM ring_photos WHERE expires<=?", (timestamp(),))
+            # Older galleries may start retention before the review store is opened.
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='photo_page_handles'"
+            ).fetchone():
+                db.execute(
+                    "DELETE FROM photo_page_handles WHERE expires<=?", (timestamp(),)
+                )
             db.execute("DELETE FROM ring_deleted WHERE expires<=?", (timestamp(),))
             db.execute(
                 "DELETE FROM ring_alerts WHERE at<?",
@@ -399,6 +470,13 @@ class PhotoStore(Store):
         with self.connection() as db:
             db.executescript(SCHEMA)
         with self.connection(write=True) as db:
+            db.execute(
+                "INSERT OR IGNORE INTO photo_cursor_key VALUES(1, ?)",
+                (secrets.token_bytes(32),),
+            )
+            self.cursor_key = db.execute(
+                "SELECT key FROM photo_cursor_key WHERE singleton=1"
+            ).fetchone()[0]
             if db.execute(
                 "INSERT OR IGNORE INTO photo_migrations VALUES('effective-sightings-v1')"
             ).rowcount:
@@ -427,21 +505,32 @@ class PhotoStore(Store):
         self.sync_sightings(db, record)
         return record
 
-    def recent(self, actor, section, cursor=None, limit=12):
+    def recent(self, actor, section, cursor=None, limit=12, *, uuid_paths=False):
         if (
             actor != owner_id(self.policy)
             or section not in ("recent", "needs-review")
             or not 1 <= limit <= 24
         ):
             raise ValueError("Invalid review page")
-        with self.connection() as db:
-            db.execute("BEGIN")
-            args = [actor, timestamp()]
+        # A UUID-only edge needs a persistent handle for a signed continuation.
+        # Reserve the writer up front only for that mixed-version response.
+        with self.connection(write=uuid_paths) as db:
+            if not uuid_paths:
+                db.execute("BEGIN")
+            now = timestamp()
+            args = [actor, now]
             clause = ""
-            if cursor:
-                anchor = authorize_row(db, self.policy, actor, cursor)
+            if cursor is not None:
                 clause = " AND (captured,id)<(?,?)"
-                args.extend([anchor["captured"], str(cursor)])
+                if len(cursor) == 36:
+                    handle = db.execute(
+                        "SELECT cursor FROM photo_page_handles WHERE handle=? AND expires>?",
+                        (cursor, now),
+                    ).fetchone()
+                    if handle is None:
+                        raise ValueError("Invalid review cursor")
+                    cursor = handle["cursor"]
+                args.extend(page_position(self.cursor_key, actor, section, cursor))
             rows = db.execute(
                 "SELECT "
                 + REVIEW_COLUMNS
@@ -458,7 +547,18 @@ class PhotoStore(Store):
                 if section == "needs-review" and not record["needsReview"]:
                     continue
                 if len(items) == limit:
-                    return dict(items=items, next=items[-1]["snapshotId"])
+                    token = page_cursor(self.cursor_key, actor, section, items[-1])
+                    if uuid_paths:
+                        expires = (datetime.now(UTC) + timedelta(days=1)).isoformat(
+                            timespec="microseconds"
+                        )
+                        token = db.execute(
+                            """INSERT INTO photo_page_handles VALUES(?,?,?)
+                            ON CONFLICT(cursor) DO UPDATE SET expires=excluded.expires
+                            RETURNING handle""",
+                            (uid(), token, expires),
+                        ).fetchone()[0]
+                    return dict(items=items, next=token)
                 items.append(
                     {
                         k: record[k]
@@ -625,19 +725,7 @@ class PhotoStore(Store):
                                 face.crop,
                             ),
                         )
-                    # An owner may have marked or dismissed an exact region before
-                    # recognition began. Retain that ID and any journal entries.
-                    for item in manual:
-                        matches = [p for p in people if p["box"] == item["box"]]
-                        if (
-                            len(matches) == 1
-                            and sum(m["box"] == item["box"] for m in manual) == 1
-                        ):
-                            detected_person = matches[0]
-                            item["faceId"] = detected_person["faceId"]
-                            item["revision"] += 1
-                            people.remove(detected_person)
-                    people += manual
+                    people = reconcile_manual(manual, people)
                 else:
                     people = json.loads(current["observations"])
                 targets = {p["faceId"]: p for p in people if p["faceId"]}

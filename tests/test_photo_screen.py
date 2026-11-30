@@ -169,6 +169,8 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
             errors = []
             page.on("pageerror", lambda exc: errors.append(str(exc)))
 
+            recent_requests = []
+
             def dispatch(route):
                 req = route.request
                 parsed = urlsplit(req.url)
@@ -200,6 +202,14 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
                     headers=headers,
                     content=req.post_data_buffer,
                 )
+                body = res.content
+                if parsed.path.startswith("/v1/photo-review/pages/recent"):
+                    recent_requests.append(parsed.path)
+                    if len(recent_requests) == 1:
+                        # Simulate a stale cursor from an earlier page response.
+                        body = json.dumps(
+                            res.json() | {"next": "v1_" + "A" * 107}
+                        ).encode()
                 route.fulfill(
                     status=res.status_code,
                     headers={
@@ -207,7 +217,7 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
                         for k, v in res.headers.items()
                         if k not in ("content-length", "content-encoding")
                     },
-                    body=res.content,
+                    body=body,
                 )
 
             page.route("**/*", dispatch)
@@ -216,6 +226,19 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
             if not mobile:
                 page.get_by_role("link", name="Courtyard").first.wait_for()
                 page.get_by_role("button", name="Recent", exact=True).click()
+                page.get_by_role("button", name="Load more photos").click()
+                playwright.expect(
+                    page.get_by_role("status").filter(has_text="Reload the photo list")
+                ).to_be_visible()
+                page.get_by_role("button", name="Reload photos").click()
+                playwright.expect(
+                    page.get_by_role("button", name="Reload photos")
+                ).to_have_count(0)
+                assert recent_requests == [
+                    "/v1/photo-review/pages/recent",
+                    "/v1/photo-review/pages/recent/v1_" + "A" * 107,
+                    "/v1/photo-review/pages/recent",
+                ]
                 page.locator(".review-card img[src^=blob]").first.evaluate(
                     "img=>img.decode()"
                 )

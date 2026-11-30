@@ -51,6 +51,44 @@ def check_standalone_review_policy():
         assert not mount.get("bind", {}).get("create_host_path", False)
 
 
+def check_mixed_release(root, baseline, selection):
+    with tempfile.TemporaryDirectory() as prior:
+        archive = subprocess.check_output(
+            [
+                "git",
+                "archive",
+                "--format=zip",
+                baseline,
+                "knownfaces",
+                "gateway/gateway.cjs",
+            ]
+        )
+        with ZipFile(BytesIO(archive)) as old:
+            old.extractall(prior)
+        for home, edge, wire in (
+            (Path(prior), root, "legacy-anchor"),
+            (root, Path(prior), "signed-handle"),
+        ):
+            check(
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                str(root / "tests/test_mixed.py"),
+                "-k",
+                selection,
+                cwd=home,
+                env={
+                    **os.environ,
+                    "PYTHONPATH": os.pathsep.join([str(home), str(root)]),
+                    "KF_TEST_MARKERS": "1",
+                    "KF_TEST_HOME": str(home),
+                    "KF_TEST_CURSOR_WIRE": wire,
+                    "KF_TEST_GATEWAY": str(edge / "gateway/gateway.cjs"),
+                },
+            )
+
+
 def main():
     check(sys.executable, "-m", "scripts.source_review")
     check(
@@ -117,39 +155,16 @@ def main():
         "gateway/review-ui.test.cjs",
         "gateway/routine.test.cjs",
     )
-    # Run the same network-level synthetic review with each side upgraded first.
+    # de2ab93 is the production UUID-paging protocol. Always exercise both
+    # pairings even if the configurable detail/preview baseline predates lists.
     root = Path.cwd()
+    paging_base = "de2ab939691cee1f9660abf7cf607cfa0e4e0a55"
     baseline = (
         os.environ.get("KF_COMPAT_BASE") or "437a8a6bd89cad27df6f0d8eb6ff0a47aa798718"
     )
-    with tempfile.TemporaryDirectory() as prior:
-        archive = subprocess.check_output(
-            [
-                "git",
-                "archive",
-                "--format=zip",
-                baseline,
-                "knownfaces",
-                "gateway/gateway.cjs",
-            ]
-        )
-        with ZipFile(BytesIO(archive)) as old:
-            old.extractall(prior)
-        for home, edge in ((prior, root), (root, Path(prior))):
-            check(
-                sys.executable,
-                "-m",
-                "pytest",
-                "-q",
-                str(root / "tests/test_mixed.py"),
-                cwd=home,
-                env={
-                    **os.environ,
-                    "PYTHONPATH": os.pathsep.join([str(home), str(root)]),
-                    "KF_TEST_MARKERS": "1",
-                    "KF_TEST_GATEWAY": str(edge / "gateway/gateway.cjs"),
-                },
-            )
+    if baseline != paging_base:
+        check_mixed_release(root=root, baseline=baseline, selection="test_mixed_review")
+    check_mixed_release(root=root, baseline=paging_base, selection="test_mixed")
     check_standalone_review_policy()
     check(
         "docker",

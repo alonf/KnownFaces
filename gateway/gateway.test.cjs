@@ -89,6 +89,7 @@ test('only exact review, paging and correction paths reach the review projection
   const backend=http.createServer((req,res)=>{
     assert.equal(req.headers.cookie,undefined);
     assert.equal(req.headers.authorization,req.url.startsWith('/v1/')?'Bearer fixture':undefined);
+    assert.equal(req.headers['x-knownfaces-cursor-format'],req.url.startsWith('/v1/photo-review/pages/')?'v1':undefined);
     res.writeHead(200,{'cache-control':'public','set-cookie':'untrusted=x','content-type':'text/plain',
       'x-knownfaces-gateway-sha256':'untrusted'}).end('ok');
   });
@@ -97,8 +98,8 @@ test('only exact review, paging and correction paths reach the review projection
     assert.equal(opts.port,8094);
     return http.request({...opts,hostname:'127.0.0.1',port:origin},cb);
   },true));
-  for(const path of ['/photos','/photos/'+sid,'/photos/auth','/photos/config','/static/review-auth.js','/v1/photo-review/'+sid+'/preview','/v1/photo-review/pages/recent','/v1/photo-review/pages/needs-review/'+sid]){
-    const res=await request(port,path,'GET',{cookie:'local=fixture',authorization:'Bearer fixture'});
+  for(const path of ['/photos','/photos/'+sid,'/photos/auth','/photos/config','/static/review-auth.js','/v1/photo-review/'+sid+'/preview','/v1/photo-review/pages/recent','/v1/photo-review/pages/recent/'+sid,'/v1/photo-review/pages/needs-review/v1_'+'a'.repeat(107)]){
+    const res=await request(port,path,'GET',{cookie:'local=fixture',authorization:'Bearer fixture','x-knownfaces-cursor-format':'from-client'});
     assert.equal(res.headers['x-knownfaces-gateway-sha256'],expected);
     assert.equal(res.statusCode,200);assert.equal(res.headers['cache-control'],'no-store');assert.equal(res.headers['set-cookie'],undefined);
   }
@@ -107,7 +108,7 @@ test('only exact review, paging and correction paths reach the review projection
   assert.equal((await request(port,'/photos/'+sid,'POST')).statusCode,404);
   const correct='/v1/photo-review/'+sid+'/correct';
   assert.equal((await request(port,correct,'POST',{authorization:'Bearer fixture','content-type':'application/json'},'{}')).statusCode,200);
-  for (const path of ['/v1/photo-review/pages/all','/v1/photo-review/pages/recent?cursor=x',correct])
+  for (const path of ['/v1/photo-review/pages/all','/v1/photo-review/pages/recent/v1_'+'a'.repeat(108),'/v1/photo-review/pages/recent?cursor=x',correct])
     assert.equal((await request(port,path)).statusCode,404);
   const label = '/v1/photo-review/'+sid+'/label';
   assert.equal((await request(port,label,'POST',{authorization:'Bearer fixture','content-type':'application/json'},'{}')).statusCode,200);
