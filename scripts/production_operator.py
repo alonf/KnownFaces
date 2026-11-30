@@ -328,7 +328,7 @@ def check_production_policy(path, cfg):
         )
 
 
-def check_installed_review(policy_path):
+def check_policy_mounts(policy_path):
     expected = hashlib.sha256(policy_path.read_bytes()).hexdigest()
     for service, path in (("mcp", "/policy.json"), ("local", "/review/policy.json")):
         if (
@@ -340,6 +340,9 @@ def check_installed_review(policy_path):
             raise SystemExit(
                 "Effective container policy differs from the installed policy"
             )
+
+
+def check_browser_ready():
     guest(
         "sudo -n docker exec -i knownfaces-home-mcp-1 python -",
         data=Path(__file__).with_name("check_home_review.py").read_bytes(),
@@ -347,7 +350,7 @@ def check_installed_review(policy_path):
 
 
 def verify_routine(home, private, cfg, release):
-    check_installed_review(private / "policy.json")
+    check_policy_mounts(private / "policy.json")
     check_production_policy(private / "policy.json", cfg)
     cmd(["git", "merge-base", "--is-ancestor", home["commit"], release])
 
@@ -474,7 +477,7 @@ def private_steps(bundle, seal, cpath, cfg, private, env, recover_from=None):
                 != read(private / "production-policy.json")
             ):
                 raise SystemExit("Installed release, gallery volume or policy mismatch")
-            check_installed_review(private / "policy.json")
+            check_policy_mounts(private / "policy.json")
             verified = graph_preview(graph)["diff"]
             if (
                 any(
@@ -495,6 +498,7 @@ def private_steps(bundle, seal, cpath, cfg, private, env, recover_from=None):
                     "Routine update changed the policy, gallery volume or installed revision"
                 )
             verify_routine(after, private, cfg, release)
+        check_browser_ready()
         blocked_site(cfg)
         fresh = evidence("production")
         post_receipt(

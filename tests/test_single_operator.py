@@ -353,6 +353,7 @@ def test_rollout_receipt_requires_verified_home(
         "blocked_site",
         "verify_publisher_grant",
         "install_home",
+        "check_browser_ready",
     ):
         monkeypatch.setattr(op, name, record(name))
     monkeypatch.setattr(op, "snapshot", lambda *a: home)
@@ -401,6 +402,12 @@ def test_rollout_receipt_requires_verified_home(
     else:
         run()
         assert calls[-1] == ("home", "success")
+        assert calls.count("check_browser_ready") == 1
+        assert (
+            calls.index(("backup", "success"))
+            < calls.index("check_browser_ready")
+            < calls.index(("home", "success"))
+        )
     assert (
         calls.index("backup")
         < calls.index(("backup", "success"))

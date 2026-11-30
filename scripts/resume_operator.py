@@ -29,8 +29,9 @@ def verify_home(cfg, connection, directory, prior, installed, closed=None):
         != op.read(prior / "production-policy.json")
     ):
         raise SystemExit("Installed release, original volume or policy differs")
-    op.check_installed_review(directory / "policy.json")
+    op.check_policy_mounts(directory / "policy.json")
     op.check_production_policy(directory / "policy.json", cfg)
+    op.check_browser_ready()
     return json.loads(
         op.module(
             "azure_release",
