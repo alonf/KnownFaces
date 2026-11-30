@@ -11,6 +11,9 @@ on:
       evidence:
         description: Fresh sanitized operator-check JSON for the installed revision
         required: true
+      reclosed_run:
+        description: Previous approved activation that opened then reclosed this same site after a failed smoke test
+        required: false
 permissions: {}
 concurrency:
   group: knownfaces-azure
@@ -45,6 +48,7 @@ jobs:
         env:
           EXPECTED_CLIENT: ${{ secrets.AZURE_CLIENT_ID }}
           PRIOR_RUN: ${{ inputs.prior_run }}
+          RECLOSED_RUN: ${{ inputs.reclosed_run }}
           EXPECTED_PLAN: ${{ inputs.plan }}
           KF_OPERATOR_CHECK: ${{ inputs.evidence }}
         run: |

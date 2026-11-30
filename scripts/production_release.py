@@ -194,10 +194,22 @@ def check_bundle(bundle, seal, env):
         raise SystemExit("Approved release binding changed; dispatch a fresh release")
 
 
-def check_activation(bundle, active):
+def check_activation(bundle, active, *, reopen_settings_sha=None):
     # azure_release.inspect_plan already compared the complete provider before/after
     # images, allowing only its production activation switches on these two resources.
     old = bundle["blocked"]
+    if reopen_settings_sha is not None:
+        if (
+            active.get("public_access_only") is not True
+            or not re.fullmatch("[0-9a-f]{64}", reopen_settings_sha)
+            or active.get("previous_settings_sha") != reopen_settings_sha
+            or active.get("active_settings_sha") != reopen_settings_sha
+        ):
+            raise SystemExit(
+                "Recovery differs from the previously verified production settings"
+            )
+    elif "public_access_only" in active:
+        raise SystemExit("Recovery requires verified reclosure provenance")
     if (
         active["state"] != "production"
         or active["target_sha"] != bundle["activation_target_sha"]
@@ -213,11 +225,17 @@ def check_activation(bundle, active):
     resources = sorted(
         c["resource_id_sha"] for c in active["changes"] if c["effect"] == "Modify"
     )
-    if resources != bundle["activation_resources"]:
+    site_only = (
+        reopen_settings_sha is not None
+        and resources == [bundle["target_id_sha"]]
+        and edits == ["microsoft.web/sites"]
+    )
+    if not site_only and resources != bundle["activation_resources"]:
         raise SystemExit("Activation targets a different resource")
-    if sorted(edits) != ["microsoft.web/sites", "microsoft.web/sites/config"] or any(
-        c["effect"] not in {"NoChange", "Modify"} for c in active["changes"]
-    ):
+    if (
+        not site_only
+        and sorted(edits) != ["microsoft.web/sites", "microsoft.web/sites/config"]
+    ) or any(c["effect"] not in {"NoChange", "Modify"} for c in active["changes"]):
         raise SystemExit(
             "Activation exceeds the approved site and web configuration changes"
         )
@@ -273,14 +291,16 @@ def verify_gate(env, api):
         raise SystemExit("The owner gate must restrict deployment to main")
 
 
-def verify_edge(site, gateway_sha, *, attempts=10):
+def verify_edge(site, gateway_sha, *, attempts=10, readiness_seconds=180):
     # Never follow redirects, retain photos, or send tokens during a public smoke test.
     if not re.fullmatch("[0-9a-f]{64}", gateway_sha):
         raise SystemExit("Invalid approved gateway fingerprint")
     host = site + ".azurewebsites.net"
+    started = time.monotonic()
+    discovery_path = "/.well-known/oauth-protected-resource/mcp"
     photo = "/v1/photo-review/00000000-0000-4000-8000-000000000001"
     for method, path, expected in [
-        ("GET", "/.well-known/oauth-protected-resource/mcp", 200),
+        ("GET", discovery_path, 200),
         ("POST", "/mcp", 401),
         ("GET", "/photos/auth", 200),
         ("GET", photo, 401),
@@ -289,17 +309,29 @@ def verify_edge(site, gateway_sha, *, attempts=10):
         ("POST", "/v1/snapshots", 404),
         ("GET", "/media/image", 404),
     ]:
-        for attempt in range(attempts):
-            conn = http.client.HTTPSConnection(host, timeout=10)
+        discovery = path == discovery_path
+        attempt = 0
+        while True:
+            remaining = readiness_seconds - (time.monotonic() - started)
+            if discovery and remaining <= 0:
+                raise SystemExit("Discovery readiness deadline expired")
+            attempt += 1
+            conn = http.client.HTTPSConnection(
+                host, timeout=min(10, remaining) if discovery else 10
+            )
             try:
                 conn.request(method, path)
                 response = conn.getresponse()
+                fingerprint = response.getheader("X-KnownFaces-Gateway-SHA256")
+                elapsed = time.monotonic() - started
+                print(
+                    f"{method} {path} attempt={attempt} elapsed={elapsed:.1f}s status={response.status} fingerprint={'present' if fingerprint is not None else 'absent'}",
+                    flush=True,
+                )
+                if fingerprint is not None and fingerprint != gateway_sha:
+                    raise SystemExit("Running gateway differs from the approved build")
                 if response.status == expected:
-                    if (
-                        expected != 404
-                        and response.getheader("X-KnownFaces-Gateway-SHA256")
-                        != gateway_sha
-                    ):
+                    if expected != 404 and fingerprint != gateway_sha:
                         raise SystemExit(
                             "Running gateway differs from the approved build"
                         )
@@ -314,15 +346,22 @@ def verify_edge(site, gateway_sha, *, attempts=10):
                     ):
                         raise SystemExit("Missing MCP bearer challenge")
                     break
-                if response.status not in (502, 503, 504):
+                startup_404 = (
+                    discovery and response.status == 404 and fingerprint is None
+                )
+                if not startup_404 and response.status not in (502, 503, 504):
                     raise SystemExit(
                         f"Unexpected status {response.status} for {method} {path}"
                     )
             finally:
                 conn.close()
-            if attempt + 1 == attempts:
+            if not discovery and attempt >= attempts:
                 raise SystemExit("Gateway did not become ready")
-            time.sleep(4)
+            time.sleep(
+                min(4, max(0, readiness_seconds - (time.monotonic() - started)))
+                if discovery
+                else 4
+            )
 
 
 def close_site(bundle, env):
