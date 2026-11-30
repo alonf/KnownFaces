@@ -53,7 +53,7 @@ def main():
     cli.add_argument(
         "--reclosed-run",
         type=int,
-        help="Activation that successfully reclosed public ingress after its smoke check failed",
+        help="Activation that successfully reclosed public ingress after its smoke check failed or its access check went unanswered",
     )
     cli.add_argument("--run", type=int)
     cli.add_argument("--digest")
