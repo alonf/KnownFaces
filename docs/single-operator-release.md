@@ -96,7 +96,9 @@ Open the resulting run and inspect the target, installed release, package and ac
 python -m scripts.resume_operator home --config $cfg --connection $conn --prior-run $prior --run $run --digest $digest
 ```
 
-This checks the current home image, gallery volume, mounted policy and blocked site again. The workflow verifies the existing blob, rechecks the exact plan, and opens ingress. When **Verify running fingerprint and anonymous denial** passes, set `$sid` to the synthetic snapshot UUID. Run the following command and sign in to the two isolated Edge sessions when prompted:
+The workstation checks the current home image, gallery volume and mounted policy while ingress is blocked. It requests the sign-in page and all four browser assets through the running home MCP service, and checks that anonymous metadata and preview requests return 401. If the page returns 500, check that UID 10001 can traverse `/app/knownfaces/static` and read its packaged files. Correct the home image and repeat the loopback check before dispatching activation.
+
+The workflow verifies the existing blob, rechecks the exact plan, and opens ingress. When **Verify running fingerprint and anonymous denial** passes, set `$sid` to the synthetic snapshot UUID. Run the following command and sign in to the two isolated Edge sessions when prompted:
 
 ```powershell
 python -m scripts.resume_operator access --config $cfg --prior-run $prior --run $run --digest $digest --snapshot $sid

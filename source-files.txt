@@ -99,6 +99,7 @@ scripts/benchmark.py
 scripts/bootstrap_infra.py
 scripts/calibrate.py
 scripts/capture_gateway.py
+scripts/check_home_review.py
 scripts/ci.py
 scripts/configure_entra.py
 scripts/configure_github.py
