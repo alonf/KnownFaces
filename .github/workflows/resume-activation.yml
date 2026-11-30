@@ -12,7 +12,7 @@ on:
         description: Fresh sanitized operator-check JSON for the installed revision
         required: true
       reclosed_run:
-        description: Previous approved activation that opened then reclosed this same site after a failed smoke test or an unanswered access check
+        description: Latest approved activation that reclosed this site after a failed smoke, unanswered access check or verified sign-in interruption
         required: false
 permissions: {}
 concurrency:

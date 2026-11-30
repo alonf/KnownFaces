@@ -4,18 +4,43 @@ import argparse
 import json
 import os
 import tempfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
 from scripts import production_operator as op, production_release as release
 from scripts.azure_release import digest
 from scripts.resume_activation import (
+    INTERRUPTED_SIGN_IN,
+    RECEIPT_WINDOW_SECONDS,
     WORKFLOW,
     check_plan,
     download,
     reclosure_record,
     recovery_args,
 )
+from scripts.resume_browser import SignInWindowClosed
+
+
+def access_deadline(jobs):
+    for job in jobs:
+        if job["name"] != "activate" or job["status"] != "in_progress":
+            continue
+        steps = {step["name"]: step for step in job["steps"]}
+        smoke = steps.get("Verify running fingerprint and anonymous denial", {})
+        wait = steps.get("Wait for authenticated and unauthorized access checks", {})
+        if smoke.get("conclusion") == "success" and wait.get("status") in {
+            "queued",
+            "pending",
+            "in_progress",
+        }:
+            start = wait.get("started_at") if wait["status"] == "in_progress" else None
+            return datetime.fromisoformat(start or smoke["completed_at"]) + timedelta(
+                seconds=RECEIPT_WINDOW_SECONDS
+            )
+    raise SystemExit(
+        "The run is not accepting browser checks. Check its activation status."
+    )
 
 
 def verify_home(cfg, connection, directory, prior, installed, closed=None):
@@ -53,7 +78,7 @@ def main():
     cli.add_argument(
         "--reclosed-run",
         type=int,
-        help="Activation that successfully reclosed public ingress after its smoke check failed or its access check went unanswered",
+        help="Latest activation that reclosed ingress after a failed smoke, unanswered access check or verified sign-in interruption",
     )
     cli.add_argument("--run", type=int)
     cli.add_argument("--digest")
@@ -160,6 +185,17 @@ def main():
             plan["active"],
             reopen_settings_sha=closed["settings_sha"] if closed else None,
         )
+        if args.operation == "access":
+            jobs = op.github_api(f"repos/{repo}/actions/runs/{args.run}/jobs")["jobs"]
+            deadline = access_deadline(jobs)
+            if datetime.now(UTC) >= deadline:
+                raise SystemExit(
+                    "The access window has expired. Check ingress reclosure."
+                )
+            print(
+                f"Complete both sign-ins by {deadline.astimezone():%H:%M:%S %Z}.",
+                flush=True,
+            )
         try:
             if args.operation == "home":
                 evidence = verify_home(
@@ -174,22 +210,6 @@ def main():
             else:
                 from scripts.resume_browser import verify_access
 
-                jobs = op.github_api(f"repos/{repo}/actions/runs/{args.run}/jobs")[
-                    "jobs"
-                ]
-                if not any(
-                    j["name"] == "activate"
-                    and j["status"] == "in_progress"
-                    and any(
-                        s["name"] == "Verify running fingerprint and anonymous denial"
-                        and s["conclusion"] == "success"
-                        for s in j["steps"]
-                    )
-                    for j in jobs
-                ):
-                    raise SystemExit(
-                        "Expected the approved activation to have passed the public smoke checks"
-                    )
                 verify_access(cfg, str(args.snapshot), plan["active"]["gateway_sha"])
                 evidence = {
                     "binding": plan["active"]["site_revision_binding"],
@@ -202,6 +222,11 @@ def main():
                 "success",
                 evidence["binding"] + " " + evidence["settings_sha"],
             )
+        except SignInWindowClosed:
+            op.post_receipt(repo, plan, "access", "failure", INTERRUPTED_SIGN_IN)
+            raise SystemExit(
+                "Edge closed twice before the sign-in check completed. Check ingress reclosure."
+            ) from None
         except (Exception, SystemExit, KeyboardInterrupt):
             op.post_receipt(
                 repo,
