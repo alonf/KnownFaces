@@ -157,3 +157,44 @@ def test_resumed_baseline_uses_the_installed_commit(monkeypatch):
     record["commit"] = "tools"
     with pytest.raises(SystemExit, match="commit mismatch"):
         release.baseline_settings(env)
+
+
+def test_browser_denial_requires_a_real_sign_in_and_both_http_denials():
+    import subprocess
+    from scripts.resume_browser import NEGATIVE_SIGN_IN, PROBE
+
+    assert (
+        "scopes:['openid','profile']" in NEGATIVE_SIGN_IN
+        and "config.scope" not in NEGATIVE_SIGN_IN
+    )
+    harness = """
+    const assert=require('node:assert/strict');
+    global.location={origin:'https://site'};
+    let mode, status, reads;
+    global.msal={PublicClientApplication:class {
+        async initialize(){}
+        getActiveAccount(){return {localAccountId:'other'};}
+        async acquireTokenSilent({scopes}){
+            if (scopes.includes('photo')) {
+                if(mode==='grant')return {accessToken:'photo-token'};
+                throw {errorCode:mode};
+            }
+            return {idToken:'sign-in-token',idTokenClaims:{aud:'client',oid:'other'}};
+        }
+    }};
+    global.fetch=async (url,options)=>{
+        if(url==='/photos/config') return Response.json({scope:'photo',clientId:'client'});
+        reads.push([url,options.headers.Authorization]);
+        return new Response(null,{status,headers:{'X-KnownFaces-Gateway-SHA256':'hash'}});
+    };
+    const args={sid:'synthetic',origin:location.origin,expectedOwner:'owner',owner:false,gateway:'hash'};
+    (async ()=>{
+        for(const [scenario, token] of [['consent_required','sign-in-token'],['grant','photo-token']]){
+            mode=scenario; status=403; reads=[]; await probe(args);
+            assert.deepEqual(reads,['','/preview'].map(s=>['/v1/photo-review/synthetic'+s,'Bearer '+token]));
+            status=200; await assert.rejects(probe(args));
+        }
+        mode='network_error';reads=[];await assert.rejects(probe(args));assert.equal(reads.length,0);
+    })().catch(e=>{console.error(e);process.exitCode=1});
+    """
+    subprocess.run(["node", "-e", "const probe=" + PROBE + ";\n" + harness], check=True)
