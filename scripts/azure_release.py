@@ -452,6 +452,7 @@ def inspect_plan(raw, inputs):
                     else "production",
                     production_site_id=site_id
                     if inputs["state"] == "production"
+                    and inputs.get("production_site_id") == site_id
                     else None,
                 )
                 if inputs["state"] == "production" and rid == site_id + "/config/web":
@@ -958,6 +959,8 @@ def main():
         }
         if production_release and args.operation != "preflight":
             inputs["settings_sha"] = settings_sha
+            pins = json.loads(os.environ.get("KF_PUBLISH_TARGETS") or "{}")
+            inputs["production_site_id"] = pins.get("production", "").lower()
         deployment = [
             "-g",
             group,

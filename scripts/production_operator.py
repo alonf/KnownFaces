@@ -218,7 +218,7 @@ def post_receipt(repo, bundle, stage, state, description):
             "api",
             "--method",
             "POST",
-            f"repos/{repo}/statuses/{bundle['blocked']['commit']}",
+            f"repos/{repo}/statuses/{bundle.get('workflow_sha') or bundle['blocked']['commit']}",
             "--input",
             "-",
         ],

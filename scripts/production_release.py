@@ -205,6 +205,10 @@ def check_activation(bundle, active):
 
 def check_approval(bundle, seal, env, api):
     check_bundle(bundle, seal, env)
+    check_owner_review(seal, env, api)
+
+
+def check_owner_review(seal, env, api):
     repo = "repos/" + env["GITHUB_REPOSITORY"]
     current = api(repo + "/branches/main")
     if not current["protected"] or current["commit"]["sha"] != env["GITHUB_SHA"]:
@@ -376,9 +380,9 @@ def read_receipt(rows, bundle, stage, owner):
     return dict(binding=binding, settings_sha=settings, checked=checked)
 
 
-def wait_receipt(bundle, stage, env):
+def wait_receipt(bundle, stage, env, timeout=3600):
     path = f"repos/{env['GITHUB_REPOSITORY']}/commits/{env['GITHUB_SHA']}/statuses?per_page=100"
-    end = time.monotonic() + 3600
+    end = time.monotonic() + timeout
     while time.monotonic() < end:
         receipt = read_receipt(github_api(path), bundle, stage, env["KF_OWNER_ID"])
         if receipt:

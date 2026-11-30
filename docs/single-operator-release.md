@@ -72,4 +72,30 @@ Use `gateway-before.json` for the [reviewed gateway and grant rollback](producti
 
 ## Production acceptance
 
+### Resume a migration that stopped at the activation preview
+
+Use **Resume verified KnownFaces activation** only when the original production run passed publication and home verification, failed its activation comparison, and skipped opening ingress. The workstation needs the original private recovery directory. GitHub needs that run's reviewed artifact and original owner approval. Both checkouts must be clean, with reviewed release tooling on protected main. The package, home revision and compiled Bicep must match the installed release.
+
+On the trusted Windows workstation, set `$cfg` and `$conn` as above and `$prior` to the interrupted run ID. Install Playwright in the workstation Python environment (`python -m pip install playwright`) and have Microsoft Edge available. Prepare a synthetic snapshot for the access checks, or submit it through the actual connector once discovery opens. Have the owner and an unauthorized test account available for sign-in. No tokens or snapshot IDs go into the dispatch.
+
+```powershell
+$inputs = python -m scripts.resume_operator preview --config $cfg --connection $conn --prior-run $prior
+if ($LASTEXITCODE -ne 0) { throw 'Home verification or Azure what-if failed' }
+$inputs | gh workflow run resume-activation.yml --ref main --json
+```
+
+Open the resulting run and inspect the target, installed release, package and activation what-if. Approve **knownfaces-production** using the exact comment in its summary. On the same checkout set `$run` to the new run ID and `$digest` to the new approval digest. After approval:
+
+```powershell
+python -m scripts.resume_operator home --config $cfg --connection $conn --prior-run $prior --run $run --digest $digest
+```
+
+This checks the current home image, gallery volume, mounted policy and blocked site again. The workflow verifies the existing blob, rechecks the exact plan, and opens ingress. When **Verify running fingerprint and anonymous denial** passes, set `$sid` to the synthetic snapshot UUID. Run the following command and sign in to the two isolated Edge sessions when prompted:
+
+```powershell
+python -m scripts.resume_operator access --config $cfg --prior-run $prior --run $run --digest $digest --snapshot $sid
+```
+
+The owner must receive the exact snapshot metadata and a JPEG preview. The other signed-in account must receive 401 or 403 on both reads. A failed sign-in does not establish either result. The workstation sends only a run-bound status. A failed check or a missing access result after 20 minutes triggers ingress closure. For a cancelled runner, use the explicit Azure closure check above. Preserve the prior gateway and gallery backup.
+
 After a successful approved deployment, refresh the actual ChatGPT connector. Submit a synthetic photo twice and compare snapshot and observation IDs. Open its exact link on the owner’s phone with Wi-Fi and VPN off. Verify signed-out and signed-in unauthorized requests for **both metadata and image** are denied. Only after these pass, submit one separately approved Ring still through the agent. An approved label must leave enrollment unchanged. Record these results separately from CI and the automated HTTPS probes.

@@ -1,0 +1,106 @@
+from pathlib import Path
+
+import pytest
+import yaml
+
+from scripts.azure_release import digest
+from scripts.resume_activation import check_source
+
+
+def test_resume_requires_approved_run_stopped_before_activation():
+    prior = {
+        "run": "123",
+        "attempt": "1",
+        "blocked": {"commit": "a" * 40, "state": "production-blocked"},
+    }
+    run = dict(
+        id=123,
+        path=".github/workflows/production.yml",
+        event="workflow_dispatch",
+        head_branch="main",
+        run_attempt=1,
+        conclusion="failure",
+        head_sha="a" * 40,
+    )
+    steps = dict.fromkeys(
+        [
+            "Verify owner approval",
+            "Validate apply identity",
+            "Validate publisher identity",
+            "Wait for workstation backup",
+            "Block ingress",
+            "Publish reviewed gateway",
+            "Wait for verified home release",
+        ],
+        "success",
+    )
+    steps.update(
+        {
+            "Compare activation to the approved predicates": "failure",
+            "Open reviewed ingress": "skipped",
+        }
+    )
+    approvals = [
+        dict(
+            state="approved",
+            user={"id": 1},
+            comment="approve " + digest(prior),
+            environments=[{"name": "knownfaces-production"}],
+        )
+    ]
+
+    def check(r, s, p):
+        check_source(r, s, p, {"KF_OWNER_ID": "1"}, approvals)
+
+    check(run, steps, prior)
+    for r, s, p in [
+        (dict(run, head_branch="other"), steps, prior),
+        (dict(run, run_attempt=2), steps, prior),
+        (run, dict(steps, **{"Wait for verified home release": "skipped"}), prior),
+        (run, dict(steps, **{"Open reviewed ingress": "success"}), prior),
+        (run, steps, dict(prior, extra="digest mismatch")),
+    ]:
+        with pytest.raises(SystemExit):
+            check(r, s, p)
+
+
+def test_resume_workflow_only_opens_reviewed_release_and_closes_on_failed_checks():
+    flow = yaml.safe_load(Path(".github/workflows/resume-activation.yml").read_text())
+    preview, activate = flow["jobs"]["preview"], flow["jobs"]["activate"]
+    assert (
+        preview["environment"] == "knownfaces-preview"
+        and activate["environment"] == "knownfaces-production"
+    )
+    assert (
+        activate["needs"] == "preview"
+        and flow["concurrency"]["group"] == "knownfaces-azure"
+    )
+    for forbidden in [
+        "publish_gateway",
+        "configure_entra",
+        "production_operator",
+        "block-production",
+        "KF_PUBLISH_CLIENT_ID",
+    ]:
+        assert forbidden not in str(flow)
+    steps = activate["steps"]
+    operations = [
+        s.get("run", "").split()[-1]
+        for s in steps
+        if "scripts.resume_activation " in s.get("run", "")
+    ]
+    assert operations == [
+        "approval",
+        "home",
+        "open",
+        "smoke",
+        "access",
+        "baseline",
+        "close",
+    ]
+    assert (
+        "failure()" in steps[-1]["if"]
+        and "cancelled()" in steps[-1]["if"]
+        and "always()" in steps[-1]["if"]
+    )
+    assert "KF_APPLY_CLIENT_ID" not in str(preview)
