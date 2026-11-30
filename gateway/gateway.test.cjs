@@ -105,4 +105,8 @@ test('only exact browser GET paths reach the review projection in production',as
   for(const path of ['/photos/'+sid+'?token=x','/photos/../admin','/static/index.html','/v1/people','/login','/v1/photo-review/'+sid+'/original'])
     assert.equal((await request(port,path)).statusCode,404);
   assert.equal((await request(port,'/photos/'+sid,'POST')).statusCode,404);
+  const label = '/v1/photo-review/'+sid+'/label';
+  assert.equal((await request(port,label,'POST',{authorization:'Bearer fixture','content-type':'application/json'},'{}')).statusCode,200);
+  for (const [method,path] of [['GET',label],['PUT',label],['POST',label+'?x=1'],['POST',label+'/'],['POST',label.replace('label','enroll')]])
+    assert.equal((await request(port,path,method)).statusCode,404);
 });

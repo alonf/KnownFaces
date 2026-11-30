@@ -26,6 +26,10 @@ Photos and derived observations expire on the home host. The local maintenance l
 
 ## Actual ChatGPT acceptance
 
+On the saved photo screen, select an existing person or choose **Draw a box** and drag around the person. Enter the label and choose **Save label**. This also works when recognition was off. The owner label appears on that observation in the app and in the MCP `review_photo` response. Selecting that observation again lets the owner correct the label.
+
+The browser needs both delegated scopes `knownfaces.photo.view` and `knownfaces.label` for this edit. Grant labeling only to the configured owner's browser client using the production Entra preview with `--browser-label`, then apply its reviewed digest from the trusted workstation. Verify that only the single-user KnownFaces consent gains `knownfaces.label`. A view-only token can retrieve the photo and receives HTTP 403 on label submission. Labeling creates no reference, recognition result or sighting.
+
 1. In the private connector, submit the synthetic 32 by 32 blue PNG below with a fresh event ID and the current UTC time. Keep the exact arguments for the retry. Save the snapshot ID and image revision. Open the returned review URL on the indicated network, sign in, and verify the blue image at that snapshot. The image has no people.
 2. With only read, intake and recognition, attempt `label_person` with that snapshot ID and image revision, box `[1,1,8,8]`, revision zero, ownerApproved true and label `Synthetic test`. Verify a scope denial and zero manual observations. Repeat the original upload and compare IDs and counts.
 3. After separate approval, ask the agent to retrieve exactly one consented Ring event photo via its own Ring connection. The caller needs access to the original bytes or a private attachment that it can read and encode. A rendered preview or a receiver-bound item URL alone cannot be submitted. Compare a locally computed source digest with the stored original if available. Repeat and check snapshot and observation IDs. Never reconstruct the pixels or ask for a public media link.

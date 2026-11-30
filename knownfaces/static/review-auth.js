@@ -6,7 +6,7 @@ async function openRemotePhoto() {
   document.querySelector(".brand").href = "/photos";
   const config = await fetch("/photos/config", {cache:"no-store"});
   if (!config.ok) throw Error("Photo review is unavailable.");
-  const {clientId, authority, scope} = await config.json();
+  const {clientId, authority, scope, labelScope} = await config.json();
   const auth = new msal.PublicClientApplication({
     auth: {clientId, authority, redirectUri: location.origin + "/photos/auth", navigateToLoginRequestUrl:false},
     cache: {cacheLocation: "sessionStorage"},
@@ -33,15 +33,37 @@ async function openRemotePhoto() {
   el("logout").onclick = () => auth.logoutRedirect({account,postLogoutRedirectUri:location.origin+"/photos"});
   if (path === "/photos") { message("Open a KnownFaces photo link to review its snapshot."); return; }
   const url = "/v1/photo-review/" + path.split("/")[2];
+  if (labelScope) {
+    try {
+      access = (await auth.acquireTokenSilent({scopes:[scope,labelScope], account})).accessToken;
+    } catch (error) {
+      if (!(error instanceof msal.InteractionRequiredAuthError)) throw error;
+    }
+  }
   const options = {headers:{Authorization:"Bearer "+access},cache:"no-store",redirect:"error",credentials:"omit"};
   const metadata = await fetch(url,options);
   if (!metadata.ok) throw Error("This photo is unavailable for this account.");
   const photo = await metadata.json();
-  const image = await fetch(url+"/preview",options);
-  if (!image.ok) throw Error("This photo is unavailable for this account.");
-  const blob = URL.createObjectURL(await image.blob());
-  window.addEventListener("pagehide",()=>{ URL.revokeObjectURL(blob); el("directory").hidden=true; },{once:true});
+  let blob;
+  async function display(record) {
+    const image = await fetch(url+"/preview",options);
+    if (!image.ok) throw Error("This photo is unavailable for this account.");
+    if (blob) URL.revokeObjectURL(blob);
+    blob = URL.createObjectURL(await image.blob());
+    showPhoto(record,blob,saveLabel);
+  }
+  async function saveLabel(selection) {
+    const token = await auth.acquireTokenSilent({scopes:[scope,labelScope], account});
+    const response = await fetch(url+"/label", {...options,method:"POST",
+      headers:{"Content-Type":"application/json",Authorization:"Bearer "+token.accessToken},
+      body:JSON.stringify(selection)});
+    if (response.status === 409) throw Error("The selection changed. Reload the photo before editing.");
+    if (response.status === 403) throw Error("This account does not have permission to label the photo.");
+    if (!response.ok) throw Error("Could not save the label. Reload the photo to check its current label.");
+    await display(await response.json());
+  }
+  window.addEventListener("pagehide",()=>{ if (blob) URL.revokeObjectURL(blob); el("directory").hidden=true; },{once:true});
   window.addEventListener("pageshow",event=>{ if(event.persisted) location.reload(); });
   el("directory").hidden=false;
-  showPhoto(photo,blob);
+  await display(photo);
 }

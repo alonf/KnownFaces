@@ -55,3 +55,11 @@ The service SHALL provide a stable Azure HTTPS deep link per saved photo and reu
 #### Scenario: Withdrawn access
 - **WHEN** another user requests the metadata or preview, or the snapshot has expired, been deleted or been revoked
 - **THEN** the service withholds the protected content even if the URL is known
+
+#### Scenario: Owner labels a person without recognition
+- **WHEN** the signed-in owner with both browser view and label permissions selects a person or draws a region on a saved snapshot and submits a label
+- **THEN** the existing photo screen and MCP photo review show the same manual observation and label without recognition or enrollment
+
+#### Scenario: View-only browser
+- **WHEN** a browser presents a valid view-only token to the label endpoint
+- **THEN** the service denies the edit and leaves the snapshot and gallery unchanged
