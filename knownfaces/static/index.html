@@ -35,6 +35,12 @@
             <svg id="photo-overlay" aria-hidden="true"><rect id="photo-selection" width="0" height="0" /></svg>
           </div>
           <ol id="photo-people"></ol>
+          <form id="photo-label" hidden>
+            <button id="photo-draw" type="button" aria-pressed="false">Draw a person box</button>
+            <p id="photo-hint" role="status"></p>
+            <label>Person label <input name="ownerLabel" dir="auto" maxlength="200" required disabled /></label>
+            <button type="submit" disabled>Save label</button>
+          </form>
         </section>
         <div class="bar">
           <h1>Face directory</h1>

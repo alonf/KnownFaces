@@ -228,3 +228,5 @@ dialog .notice {
 .photo-frame svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 #photo-selection { fill: none; stroke: #ffdc49; stroke-width: 4; vector-effect: non-scaling-stroke; }
 #photo-people button[aria-pressed="true"] { outline: 2px solid currentColor; }
+.photo-frame svg.drawing { pointer-events: auto; touch-action: none; cursor: crosshair; }
+#photo-label[hidden] { display: none; }

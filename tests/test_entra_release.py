@@ -278,6 +278,8 @@ def test_partial_browser_creation_resumes_without_duplicate_app_or_grant(graph_c
     "case",
     [
         "valid",
+        "label-granted",
+        "label-requested",
         "missing",
         "tenant",
         "wrong-owner",
@@ -301,6 +303,10 @@ def test_installed_browser_signin_preflight(graph_cli, capsys, case):
         id=uid(51),
     )
     signin = photo | dict(resourceId=graph["id"], scope="profile openid", id=uid(52))
+    if case == "label-granted":
+        photo["scope"] += " knownfaces.label"
+    if case == "label-requested":
+        sys.argv.append("--browser-label")
     if case != "missing-photo":
         grants.append(photo)
     changes = {
@@ -316,12 +322,17 @@ def test_installed_browser_signin_preflight(graph_cli, capsys, case):
     if case == "duplicate":
         grants.append(signin | {"id": uid(53)})
     sys.argv.append("--require-browser-signin")
-    if case in {"valid", "missing-photo"}:
+    if case in {"valid", "label-granted", "label-requested", "missing-photo"}:
         entra.main()
         report = json.loads(capsys.readouterr().out.split("Graph review digest")[0])
         assert report["photo-review"]["singleUserGrant"]["add"] == (
-            [entra.PHOTO] if case == "missing-photo" else []
+            [entra.PHOTO]
+            if case == "missing-photo"
+            else ["knownfaces.label"]
+            if case == "label-requested"
+            else []
         )
+        assert "knownfaces.label" not in report["photo-review"]["permissions"]["add"]
     else:
         with pytest.raises(SystemExit, match="consent"):
             entra.main()

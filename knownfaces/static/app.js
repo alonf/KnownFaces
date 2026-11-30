@@ -64,11 +64,39 @@ function portrait(sample) {
 function date(time) {
   return time ? new Date(time).toLocaleString() : "No camera sightings";
 }
-function showPhoto(review, previewUrl) {
+function showPhoto(review, previewUrl, saveLabel) {
     el("photo-review").hidden = false;
     el("photo-preview").src = previewUrl;
     el("photo-event").textContent = [review.cameraId, date(review.capturedAt), review.status].join(" · ");
     const selection = el("photo-selection");
+    const form = el("photo-label");
+    const overlay = el("photo-overlay");
+    const draw = el("photo-draw");
+    const hint = el("photo-hint");
+    const input = form.elements.ownerLabel;
+    const submit = form.querySelector('[type="submit"]');
+    const editable = review.canLabel === true && typeof saveLabel === "function";
+    let target = null, start = null, pointer = null;
+    form.hidden = !editable;
+    input.value = "";
+    input.disabled = submit.disabled = true;
+    function drawing(enabled) {
+      overlay.classList.toggle("drawing", enabled);
+      draw.setAttribute("aria-pressed", String(enabled));
+    }
+    function mark(box) {
+      ["x","y","width","height"].forEach((attr,i) => selection.setAttribute(attr,box[i]));
+    }
+    function choose(key, box, label) {
+      drawing(false);
+      target = key;
+      mark(box);
+      input.value = label || "";
+      input.disabled = submit.disabled = !editable;
+      hint.textContent = "Enter the label for the highlighted person.";
+    }
+    drawing(false);
+    hint.textContent = review.people.length ? "Select a person below the photo or draw a box." : "Draw a box around the person you want to label.";
     selection.setAttribute("width", 0);
     el("photo-overlay").setAttribute("viewBox", [0,0,review.width,review.height].join(" "));
     el("photo-people").replaceChildren(...review.people.map((p,index) => {
@@ -76,17 +104,60 @@ function showPhoto(review, previewUrl) {
       const button = text("button", [
         "Person " + (index + 1),
         p.ownerLabel ? "Owner label: " + p.ownerLabel : "Unlabeled",
-        p.modelMatch ? "Model match: " + p.modelMatch.name : p.modelResult.replaceAll("_", " "),
+        p.modelMatch ? "Model match: " + p.modelMatch.name : review.status === "pending" ? "Recognition pending" : p.modelResult.replaceAll("_", " "),
       ].join(" · "));
       button.type = "button";
       button.setAttribute("aria-pressed", "false");
       button.onclick = () => {
         for (const other of el("photo-people").querySelectorAll("button")) other.setAttribute("aria-pressed", String(other === button));
-        ["x","y","width","height"].forEach((attr,i) => selection.setAttribute(attr,p.box[i]));
+        choose({personObservationId:p.personObservationId,revision:p.revision}, p.box, p.ownerLabel);
       };
       row.append(button);
       return row;
     }));
+    if (!editable) return;
+    draw.onclick = () => {
+      const enable = !overlay.classList.contains("drawing");
+      drawing(enable);
+      start = pointer = target = null;
+      selection.setAttribute("width", 0);
+      input.value = "";
+      input.disabled = submit.disabled = true;
+      for (const button of el("photo-people").querySelectorAll("button")) button.setAttribute("aria-pressed","false");
+      hint.textContent = enable ? "Drag from one corner of the person to the opposite corner." : "Select a person or draw a box.";
+    };
+    function point(event) {
+      const r = overlay.getBoundingClientRect();
+      return [Math.round(review.width * Math.max(0,Math.min(1,(event.clientX-r.left)/r.width))),
+              Math.round(review.height * Math.max(0,Math.min(1,(event.clientY-r.top)/r.height)))];
+    }
+    function rectangle(event) {
+      const [x,y] = point(event);
+      return [Math.min(start[0],x),Math.min(start[1],y),Math.abs(start[0]-x),Math.abs(start[1]-y)];
+    }
+    overlay.onpointerdown = event => {
+      if (!event.isPrimary || event.button !== 0 || !overlay.classList.contains("drawing")) return;
+      pointer = event.pointerId;
+      overlay.setPointerCapture(pointer);
+      start = point(event);
+      mark([start[0],start[1],0,0]);
+    };
+    overlay.onpointermove = event => { if (start && pointer === event.pointerId) mark(rectangle(event)); };
+    overlay.onpointerup = event => {
+      if (!start || pointer !== event.pointerId) return;
+      const box = rectangle(event);
+      start = pointer = null;
+      if (box[2] && box[3]) choose({box,revision:0}, box, "");
+    };
+    overlay.onpointercancel = () => { start = pointer = null; selection.setAttribute("width",0); };
+    form.onsubmit = run(async () => {
+      if (!target || submit.disabled || !input.value.trim()) return;
+      submit.disabled = true;
+      try {
+        await saveLabel({...target,imageRevision:review.imageRevision,ownerLabel:input.value.trim()});
+        hint.textContent = "Label saved.";
+      } finally { submit.disabled = input.disabled; }
+    });
 }
 async function list(more = false) {
   const snapshot = new URLSearchParams(location.search).get("snapshot");

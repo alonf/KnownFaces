@@ -202,7 +202,18 @@ def browser_policy(installed, browser_id, origin, requested):
     return RemotePolicy.model_validate(data)
 
 
-def validate(state, tenant, origin, owner, requested, redirect, installed, explicit):
+def validate(
+    state,
+    tenant,
+    origin,
+    owner,
+    requested,
+    redirect,
+    installed,
+    explicit,
+    *,
+    browser_label=False,
+):
     api = state["api"]["app"] or {}
     client = state["chatgpt"]["app"] or {}
     api_id = api.get("appId", PENDING)
@@ -288,8 +299,15 @@ def validate(state, tenant, origin, owner, requested, redirect, installed, expli
             entry,
             state["api"]["sp"],
             owner,
-            allowed if explicit else {"knownfaces.read"},
+            (allowed | {"knownfaces.label"} if role == "photo-review" else allowed)
+            if explicit
+            else {"knownfaces.read"},
         )
+        # The editable screen uses incremental delegated consent. The browser
+        # registration continues to declare only its original viewing permission.
+        grant_target = target
+        if role == "photo-review" and (browser_label or "knownfaces.label" in before):
+            grant_target = target | {"knownfaces.label"}
         diff[role] = {
             "registration": "existing" if entry["app"] else "create",
             "principal": "existing" if entry["sp"] else "create",
@@ -297,8 +315,8 @@ def validate(state, tenant, origin, owner, requested, redirect, installed, expli
             if role == "photo-review"
             else ("add" if redirect and redirect not in callbacks else "keep"),
             "permissions": delta(declared(entry["app"], api_id, allowed), target),
-            "singleUserGrant": delta(before, target),
-            "desiredGrant": sorted(target),
+            "singleUserGrant": delta(before, grant_target),
+            "desiredGrant": sorted(grant_target),
         }
     return diff
 
@@ -351,6 +369,7 @@ def reconcile(graph, site, marker, state, diff, origin, owner, requested, redire
         if not entry["sp"]:
             entry["sp"] = graph("POST", "servicePrincipals", {"appId": app["appId"]})
         if role != "api" and any(change["singleUserGrant"].values()):
+            target = set(change["desiredGrant"])
             grant = entry["grant"]
             body = {"scope": " ".join(sorted(target))}
             if not target:
@@ -391,12 +410,19 @@ def main():
         action="store_true",
         help="Verify the installed browser owner has exactly openid and profile on Microsoft Graph",
     )
+    cli.add_argument(
+        "--browser-label",
+        action="store_true",
+        help="Include owner-only browser labeling consent",
+    )
     cli.add_argument("--home-policy", type=Path)
     cli.add_argument("--without-read", action="store_true")
     args = cli.parse_args()
     if args.require_browser_signin and (not args.production_review or args.apply):
         cli.error("Browser sign-in preflight requires a read-only production review")
     explicit = args.workflow_scopes is not None
+    if args.browser_label and not args.production_review:
+        cli.error("Browser labeling requires the installed production policy")
     if args.without_read and not explicit:
         cli.error("--without-read requires explicit --workflow-scopes")
     if args.production_review and (
@@ -461,7 +487,15 @@ def main():
         require_signin=args.require_browser_signin,
     )
     diff = validate(
-        state, tenant, origin, owner, requested, args.redirect, installed, explicit
+        state,
+        tenant,
+        origin,
+        owner,
+        requested,
+        args.redirect,
+        installed,
+        explicit,
+        browser_label=args.browser_label,
     )
 
     def local_policy():

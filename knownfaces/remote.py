@@ -193,8 +193,11 @@ def build_remote(policy, store, verifier):
     @app.middleware("http")
     async def protect(request: Request, call_next):
         path = request.scope["path"]
-        is_browser = web and browser.ROUTE.fullmatch(path) is not None
-        if is_browser and (request.method != "GET" or request.scope["query_string"]):
+        is_browser = web and (
+            request.method == "GET" and browser.ROUTE.fullmatch(path) is not None
+            or request.method == "POST" and browser.LABEL_ROUTE.fullmatch(path) is not None
+        )
+        if is_browser and request.scope["query_string"]:
             return JSONResponse({"error": "not_found"}, 404)
         if (
             not is_browser and path not in {"/mcp", METADATA, METADATA + "/mcp"}

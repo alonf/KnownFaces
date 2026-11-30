@@ -20,10 +20,12 @@ function headersFor(message, allowed) {
 
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const browserPath = new RegExp('^(?:/photos(?:/(?:auth|config|'+uuid+'))?|/static/(?:app\\.js|review-auth\\.js|msal-browser\\.min\\.js|style\\.css)|/v1/photo-review/'+uuid+'(?:/preview)?)$');
+const labelPath = new RegExp('^/v1/photo-review/'+uuid+'/label$');
 function gateway(host, active, connect = http.request, reviewEnabled = false) {
   return http.createServer((req, res) => {
     res.setHeader('cache-control', 'no-store');
-    const browser = reviewEnabled && req.method === 'GET' && browserPath.test(req.url);
+    const labelWrite = reviewEnabled && req.method === 'POST' && labelPath.test(req.url);
+    const browser = labelWrite || (reviewEnabled && req.method === 'GET' && browserPath.test(req.url));
     if (browser) {
       res.setHeader('referrer-policy','no-referrer');
       res.setHeader('x-content-type-options','nosniff');
@@ -35,9 +37,15 @@ function gateway(host, active, connect = http.request, reviewEnabled = false) {
     }
     if (reviewEnabled) res.setHeader('x-knownfaces-gateway-sha256', gatewaySha);
     // Use a DNS name so App Service can select the Hybrid Connection. No input selects the target.
+    const forwarded = browser ? {} : headersFor(req, requestHeaders);
+    if (browser && req.url.startsWith('/v1/photo-review/')) {
+      for (const key of labelWrite ? ['authorization','content-type','origin'] : ['authorization']) {
+        if (req.headers[key]) forwarded[key] = req.headers[key];
+      }
+    }
     const upstream = connect({
       hostname: 'knownfaces-mcp.invalid', port: 8094, method: req.method, path: req.url,
-      headers: { ...(browser ? (req.url.startsWith("/v1/photo-review/") && req.headers.authorization ? {authorization:req.headers.authorization} : {}) : headersFor(req, requestHeaders)), host }, agent: false,
+      headers: { ...forwarded, host }, agent: false,
     }, reply => {
       const headers = browser ? Object.fromEntries(['content-type','content-security-policy','www-authenticate']
         .filter(k => reply.headers[k]).map(k => [k,reply.headers[k]])) : headersFor(reply, responseHeaders);

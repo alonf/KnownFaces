@@ -687,3 +687,68 @@ def test_read_can_be_revoked_while_intake_remains_enabled(flow):
     policy = RemotePolicy.load(path).model_copy(update={"read_enabled": False})
     assert "knownfaces.read" not in policy.enabled_scopes
     assert "knownfaces.intake" in policy.enabled_scopes
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_browser_labels_pending_photo_without_recognition(flow, monkeypatch):
+    from uuid import uuid4
+
+    invoke, _, db, path = flow
+    policy = RemotePolicy.load(path)
+    monkeypatch.setattr(
+        photo_store.PhotoStore,
+        "analyze",
+        lambda *args: pytest.fail("Unexpected recognition"),
+    )
+    saved = invoke("submit_photo", upload("back") | {"recognize": False})
+    sid = saved["snapshotId"]
+    url = "/v1/photo-review/" + sid
+    client = str(policy.photo_review.browser_client_id)
+
+    def auth(scope, **claims):
+        return {
+            "Authorization": "Bearer "
+            + invoke.token(scope, **({"azp": client} | claims))
+        }
+
+    view = "knownfaces.photo.view"
+    both = view + " knownfaces.label"
+    edit = dict(
+        imageRevision=saved["imageRevision"],
+        revision=0,
+        box=[30, 12, 100, 150],
+        ownerLabel="Synthetic person",
+    )
+
+    def post(headers, body):
+        return invoke.http.post(url + "/label", headers=headers, json=body)
+
+    public_record = invoke.http.get(url, headers=auth(view)).json()
+    assert public_record["people"] == [] and public_record["status"] == "pending"
+    assert invoke.http.get(url, headers=auth(view)).json()["canLabel"] is False
+    assert invoke.http.get(url, headers=auth(both)).json()["canLabel"] is True
+    assert post({}, edit).status_code == 401
+    assert post(auth(view), edit).status_code == 403
+    assert post(auth("knownfaces.label"), edit).status_code == 403
+    assert post(auth(both, oid=str(uuid4())), edit).status_code == 401
+    assert post(auth(both, azp=str(policy.connector_id)), edit).status_code == 401
+    assert (
+        post(auth(both) | {"origin": "https://unrelated.invalid"}, edit).status_code
+        == 403
+    )
+    assert post(auth(both), edit | {"imageRevision": "f" * 64}).status_code == 409
+    assert post(auth(both), edit | {"box": [0, 0, 9999, 10]}).status_code == 422
+    assert post(auth(both), edit | {"enroll": True}).status_code == 422
+    assert invoke.http.get(url, headers=auth(view)).json()["people"] == []
+    done = post(auth(both), edit)
+    assert done.status_code == 200
+    [person] = done.json()["people"]
+    assert person["ownerLabel"] == edit["ownerLabel"] and person["faceId"] is None
+    assert invoke("review_photo", {"snapshotId": sid}, "knownfaces.read")["people"] == [
+        person
+    ]
+    assert post(auth(both), edit).status_code == 409
+    with db.connection() as sql:
+        for table in ("people", "samples", "ring_refs", "ring_sightings"):
+            assert sql.execute("SELECT count(*) FROM " + table).fetchone()[0] == 0
+        assert sql.execute("SELECT count(*) FROM ring_changes").fetchone()[0] == 1
