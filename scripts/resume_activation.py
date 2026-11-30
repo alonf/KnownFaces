@@ -62,6 +62,63 @@ def check_source(run, steps, prior, env, approvals):
         raise SystemExit("Missing owner approval for the prior release")
 
 
+def reclosure_record(repo, rid, prior, owner):
+    if not rid:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        download(repo, rid, "reviewed-activation", tmp)
+        opened = release.read(Path(tmp) / "resume.json")
+    path = f"repos/{repo}/actions/runs/{rid}"
+    run = github_api(path)
+    (job,) = [j for j in github_api(path + "/jobs")["jobs"] if j["name"] == "activate"]
+    steps = {s["name"]: s["conclusion"] for s in job["steps"]}
+    expected = {
+        "Verify current home release and policy": "success",
+        "Verify package and apply exact activation preview": "success",
+        "Verify running fingerprint and anonymous denial": "failure",
+        "Wait for authenticated and unauthorized access checks": "skipped",
+        "Reclose ingress on failed or incomplete activation": "success",
+    }
+    if (
+        run["path"] != WORKFLOW
+        or run["event"] != "workflow_dispatch"
+        or run["head_branch"] != "main"
+        or run["run_attempt"] != 1
+        or run["conclusion"] != "failure"
+        or opened["attempt"] != "1"
+        or opened["run"] != rid
+        or opened["workflow_sha"] != run["head_sha"]
+        or opened["prior_run"] != prior["run"]
+        or opened["prior_digest"] != digest(prior)
+        or opened["target"] != prior["target"]
+        or any(steps.get(k) != v for k, v in expected.items())
+    ):
+        raise SystemExit(
+            "Expected verified open, failed smoke and successful reclosure of this release"
+        )
+    seal = digest(opened)
+    if not any(
+        r["state"] == "approved"
+        and str(r["user"]["id"]) == owner
+        and r.get("comment") == "approve " + seal
+        and any(e["name"] == "knownfaces-production" for e in r["environments"])
+        for r in github_api(path + "/approvals")
+    ):
+        raise SystemExit("Missing owner approval for reclosed activation")
+    release.check_activation(
+        prior,
+        opened["active"],
+        reopen_settings_sha=(opened.get("reclosure") or {}).get("settings_sha"),
+    )
+    return dict(
+        run=rid, digest=seal, settings_sha=opened["active"]["active_settings_sha"]
+    )
+
+
+def recovery_args(record):
+    return ["--reopen-settings-sha", record["settings_sha"]] if record else []
+
+
 def az_release(operation, installed, *args):
     subprocess.run(
         [
@@ -99,11 +156,20 @@ def prepare(base, env):
     if prior["target"] != target:
         raise SystemExit("Installed release target differs from protected target")
     installed = prior["blocked"]["commit"]
+    closed = reclosure_record(repo, env.get("RECLOSED_RUN"), prior, env["KF_OWNER_ID"])
     az_release(
-        "preview", installed, "--target", "production", "--record", base / "active.json"
+        "preview",
+        installed,
+        "--target",
+        "production",
+        "--record",
+        base / "active.json",
+        *recovery_args(closed),
     )
     active = release.read(base / "active.json")
-    release.check_activation(prior, active)
+    release.check_activation(
+        prior, active, reopen_settings_sha=closed["settings_sha"] if closed else None
+    )
     if digest(active) != env["EXPECTED_PLAN"]:
         raise SystemExit("Azure preview differs from the workstation preview")
     plan = dict(
@@ -116,10 +182,17 @@ def prepare(base, env):
         target_id_sha=digest(target),
         active=active,
     )
+    if closed:
+        plan["reclosure"] = closed
     (base / "resume.json").write_text(json.dumps(plan))
     seal = digest(plan)
     release.output("digest", seal)
     with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as f:
+        if closed:
+            print(
+                f"Recovery from verified closure in run {closed['run']}. The only write is PATCH properties.publicNetworkAccess from Disabled to Enabled on the pinned site.",
+                file=f,
+            )
         print(
             f"## Activation of installed release `{installed}`\n\nTarget `{site}` · prior run {rid}\n\n"
             f"Workflow `{plan['workflow_sha']}` · package `{active['package_sha']}`\n\n"
@@ -184,9 +257,14 @@ def main():
             path,
             "--digest",
             digest(active),
+            *recovery_args(plan.get("reclosure")),
         )
     elif args.operation == "smoke":
-        release.verify_edge(env["KF_SITE"], active["gateway_sha"])
+        release.verify_edge(
+            env["KF_SITE"],
+            active["gateway_sha"],
+            readiness_seconds=release.ACTIVATION_READINESS_SECONDS,
+        )
     elif args.operation == "close":
         release.close_site(plan, env)
     else:

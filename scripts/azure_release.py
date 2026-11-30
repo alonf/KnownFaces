@@ -128,13 +128,16 @@ def activation_only(change, target="synthetic"):
         raise ValueError("Activation has unrelated changes")
 
 
-def production_activation(change, settings_sha, target, *, production_site_id=None):
+def production_activation(
+    change, settings_sha, target, *, production_site_id=None, reopening=False
+):
     """Prove the final switch against the effective settings omitted from ARM's before image."""
     before, after = (copy.deepcopy(change[key]) for key in ("before", "after"))
     old, new = before["properties"], after["properties"]
     if change["resourceId"].lower().endswith("/config/web"):
         if (
-            old.get("ipSecurityRestrictionsDefaultAction") != "Deny"
+            old.get("ipSecurityRestrictionsDefaultAction")
+            != ("Allow" if reopening else "Deny")
             or new.get("ipSecurityRestrictionsDefaultAction") != "Allow"
         ):
             raise ValueError("Expected the reviewed web access switch")
@@ -149,7 +152,10 @@ def production_activation(change, settings_sha, target, *, production_site_id=No
         expected = {s["name"]: s["value"] for s in new.get("appSettings", [])}
         if (
             expected.get("KF_EDGE_STATE") != target
-            or digest(expected | {"KF_EDGE_STATE": "blocked"}) != settings_sha
+            or digest(
+                expected if reopening else expected | {"KF_EDGE_STATE": "blocked"}
+            )
+            != settings_sha
         ):
             raise ValueError("Effective blocked settings disagree with activation")
         if (
@@ -159,14 +165,31 @@ def production_activation(change, settings_sha, target, *, production_site_id=No
         ):
             raise ValueError("ARM and live settings disagree")
         for cfg in (old, new):
-            cfg.pop("appSettings", None)
+            rows = cfg.pop("appSettings", [])
+            if reopening and (
+                any(set(row) != {"name", "value"} for row in rows)
+                or len({row["name"] for row in rows}) != len(rows)
+            ):
+                raise ValueError("Unexpected or duplicate app setting")
             cfg.pop("ipSecurityRestrictionsDefaultAction")
             # App Service synthesizes a final default rule when no custom rules exist.
             rules = cfg.pop("ipSecurityRestrictions", [])
+            if reopening and (
+                len(rules) > 1
+                or any(
+                    set(rule)
+                    - {"ipAddress", "action", "priority", "name", "description"}
+                    or rule.get("name", "Allow all") != "Allow all"
+                    or rule.get("description", "Allow all access") != "Allow all access"
+                    for rule in rules
+                )
+            ):
+                raise ValueError("Unexpected custom ingress rule")
             if any(
                 rule.get("ipAddress") != "Any"
                 or rule.get("priority") != 2147483647
-                or rule.get("action") not in {"Allow", "Deny"}
+                or rule.get("action")
+                not in ({"Allow"} if reopening else {"Allow", "Deny"})
                 for rule in rules
             ):
                 raise ValueError("Unexpected custom ingress rule")
@@ -437,9 +460,40 @@ def inspect_plan(raw, inputs):
         if effect in {"Create", "Modify"} and not isinstance(change.get("after"), dict):
             raise ValueError("Missing full predicted resource")
         require_closed_site(kind, change, inputs)
-        if (
-            inputs["state"] in {"synthetic", "production", "rollback"}
-            and effect == "Modify"
+        unchanged_recovery_web = False
+        if inputs.get("reopen_settings_sha"):
+            allowed_paths = (
+                {
+                    "properties.publicNetworkAccess",
+                    "properties.siteConfig.netFrameworkVersion",
+                    "properties.siteConfig.localMySqlEnabled",
+                }
+                if rid == site_id
+                else {"properties.appSettings", "properties.ipSecurityRestrictions"}
+            )
+            if any(
+                field.get("path") not in allowed_paths
+                for field in change.get("delta") or []
+            ):
+                raise ValueError("Unexpected property delta in reclosed site recovery")
+            if effect == "NoChange" and (
+                change.get("delta") or change.get("before") != change.get("after")
+            ):
+                raise ValueError("Inconsistent unchanged resource in recovery what-if")
+            unchanged_recovery_web = (
+                effect == "NoChange" and rid == site_id + "/config/web"
+            )
+            if unchanged_recovery_web:
+                props = (change.get("after") or {}).get("properties") or {}
+                if not all(
+                    isinstance(props.get(k), list)
+                    for k in ("appSettings", "ipSecurityRestrictions")
+                ):
+                    raise ValueError(
+                        "Incomplete unchanged web configuration in recovery what-if"
+                    )
+        if inputs["state"] in {"synthetic", "production", "rollback"} and (
+            effect == "Modify" or unchanged_recovery_web
         ):
             if inputs["state"] == "synthetic":
                 activation_only(change)
@@ -454,6 +508,7 @@ def inspect_plan(raw, inputs):
                     if inputs["state"] == "production"
                     and inputs.get("production_site_id") == site_id
                     else None,
+                    reopening=bool(inputs.get("reopen_settings_sha")),
                 )
                 if inputs["state"] == "production" and rid == site_id + "/config/web":
                     settings = change["after"]["properties"]["appSettings"]
@@ -492,9 +547,30 @@ def inspect_plan(raw, inputs):
                 **({"verified_template_inputs": proofs} if proofs else {}),
             }
         )
-    if inputs["state"] in {"synthetic", "production", "rollback"} and {
-        item["type"] for item in reviewed if item["effect"] == "Modify"
-    } != (
+    changed_types = {item["type"] for item in reviewed if item["effect"] == "Modify"}
+    if inputs.get("reopen_settings_sha"):
+        if (
+            inputs["state"] != "production"
+            or inputs.get("production_site_id") != site_id
+            or inputs["settings_sha"] != inputs["reopen_settings_sha"]
+            or active_settings.get("active_settings_sha") != inputs["settings_sha"]
+            or changed_types
+            not in (
+                {"microsoft.web/sites"},
+                {"microsoft.web/sites", "microsoft.web/sites/config"},
+            )
+            or sorted(c["resource_id_sha"] for c in reviewed)
+            != sorted(map(digest, [site_id, site_id + "/config/web"]))
+        ):
+            raise ValueError(
+                "Recovery requires the pinned site, web config and reviewed active settings"
+            )
+        active_settings["public_access_only"] = True
+    elif inputs["state"] in {
+        "synthetic",
+        "production",
+        "rollback",
+    } and changed_types != (
         {"microsoft.web/sites", "microsoft.web/sites/config"}
         if inputs.get("template")
         else {"microsoft.web/sites"}
@@ -538,9 +614,29 @@ def publication_ingress(azure, site_id):
     return values
 
 
+def reopen_public_access(azure, site_id):
+    if publication_ingress(azure, site_id) != ("Disabled", "Allow", "Deny"):
+        raise SystemExit("Recovery ingress changed after what-if")
+    azure(
+        "rest",
+        "--method",
+        "patch",
+        "--url",
+        "https://management.azure.com" + site_id + "?api-version=2024-11-01",
+        "--body",
+        json.dumps({"properties": {"publicNetworkAccess": "Enabled"}}),
+        "-o",
+        "none",
+    )
+
+
 def blocked_package_account(azure, group, site_id):
     if publication_ingress(azure, site_id) != ("Disabled", "Deny", "Deny"):
         raise SystemExit("Operation requires a verified blocked site")
+    return package_account(azure, group)
+
+
+def package_account(azure, group):
     accounts = json.loads(
         azure(
             "storage",
@@ -799,6 +895,10 @@ def main():
     )
     cli.add_argument("--record", type=Path)
     cli.add_argument(
+        "--reopen-settings-sha",
+        help="Reopen only publicNetworkAccess after verified emergency closure",
+    )
+    cli.add_argument(
         "--installed-release",
         help="Activate the immutable package of a previously installed revision",
     )
@@ -840,6 +940,14 @@ def main():
         }[args.operation]
     )
     commit = run(["git", "rev-parse", "HEAD"]).decode().strip()
+    if args.reopen_settings_sha and (
+        not args.installed_release
+        or args.operation not in {"preview", "activate-production"}
+        or not re.fullmatch("[0-9a-f]{64}", args.reopen_settings_sha)
+    ):
+        cli.error(
+            "Recovery requires a verified production settings digest and installed release"
+        )
     run(["git", "diff", "--quiet", "HEAD", "--", "."])
     if args.installed_release:
         if (
@@ -961,6 +1069,17 @@ def main():
             inputs["settings_sha"] = settings_sha
             pins = json.loads(os.environ.get("KF_PUBLISH_TARGETS") or "{}")
             inputs["production_site_id"] = pins.get("production", "").lower()
+            if args.reopen_settings_sha:
+                if (
+                    site_id.lower() != inputs["production_site_id"]
+                    or settings_sha != args.reopen_settings_sha
+                    or publication_ingress(azure, site_id)
+                    != ("Disabled", "Allow", "Deny")
+                ):
+                    raise SystemExit(
+                        "Expected the pinned, reclosed production site and exact active settings"
+                    )
+                inputs["reopen_settings_sha"] = args.reopen_settings_sha
         deployment = [
             "-g",
             group,
@@ -975,10 +1094,14 @@ def main():
             ],
         ]
         if applying and state in {"synthetic", "production", "rollback"}:
-            account = blocked_package_account(
-                azure,
-                group,
-                inputs["group_id"] + "/providers/Microsoft.Web/sites/" + site,
+            account = (
+                package_account(azure, group)
+                if args.reopen_settings_sha
+                else blocked_package_account(
+                    azure,
+                    group,
+                    inputs["group_id"] + "/providers/Microsoft.Web/sites/" + site,
+                )
             )
             verify_relay(azure, group, site, sub)
             blob = Path(temp) / "verified.zip"
@@ -1038,6 +1161,10 @@ def main():
                 if public_site_check(azure, site_id) != revision:
                     raise SystemExit("Site changed after what-if")
                 checked_settings(binding, os.environ["KF_OPERATOR_CHECK"])
+            if args.reopen_settings_sha:
+                reopen_public_access(azure, site_id)
+                print("Applied reviewed publicNetworkAccess switch")
+                return
             azure(
                 "deployment",
                 "group",

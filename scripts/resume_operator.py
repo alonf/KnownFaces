@@ -9,11 +9,17 @@ from uuid import UUID
 
 from scripts import production_operator as op, production_release as release
 from scripts.azure_release import digest
-from scripts.resume_activation import WORKFLOW, check_plan, download
+from scripts.resume_activation import (
+    WORKFLOW,
+    check_plan,
+    download,
+    reclosure_record,
+    recovery_args,
+)
 
 
-def verify_home(cfg, connection, directory, prior, installed):
-    op.blocked_site(cfg)
+def verify_home(cfg, connection, directory, prior, installed, closed=None):
+    op.blocked_site(cfg, web_default="Allow" if closed else "Deny")
     op.workstation_ssh(connection, directory)
     home = op.snapshot(directory)
     if (
@@ -43,6 +49,11 @@ def main():
     cli.add_argument("--config", required=True, type=Path)
     cli.add_argument("--connection", type=Path)
     cli.add_argument("--prior-run", required=True, type=int)
+    cli.add_argument(
+        "--reclosed-run",
+        type=int,
+        help="Activation that successfully reclosed public ingress after its smoke check failed",
+    )
     cli.add_argument("--run", type=int)
     cli.add_argument("--digest")
     cli.add_argument("--snapshot", type=UUID)
@@ -68,8 +79,17 @@ def main():
     installed = previous["blocked"]["commit"]
     with tempfile.TemporaryDirectory(dir=prior.parent) as tmp:
         directory = Path(tmp)
+        owner = str(op.github_api("users/" + cfg["reviewer"])["id"])
         if args.operation == "preview":
-            evidence = verify_home(cfg, args.connection, directory, prior, installed)
+            closed = reclosure_record(
+                repo,
+                str(args.reclosed_run) if args.reclosed_run else None,
+                previous,
+                owner,
+            )
+            evidence = verify_home(
+                cfg, args.connection, directory, prior, installed, closed
+            )
             os.environ["KF_OPERATOR_CHECK"] = json.dumps(evidence)
             op.module(
                 "azure_release",
@@ -80,15 +100,21 @@ def main():
                 installed,
                 "--record",
                 directory / "active.json",
+                *recovery_args(closed),
             )
             active = op.read(directory / "active.json")
-            release.check_activation(previous, active)
+            release.check_activation(
+                previous,
+                active,
+                reopen_settings_sha=closed["settings_sha"] if closed else None,
+            )
             print(
                 json.dumps(
                     {
                         "plan": digest(active),
                         "evidence": json.dumps(evidence, separators=(",", ":")),
                         "prior_run": previous["run"],
+                        **({"reclosed_run": closed["run"]} if closed else {}),
                     }
                 )
             )
@@ -104,7 +130,6 @@ def main():
         download(repo, str(args.run), "reviewed-activation", directory)
         plan = op.read(directory / "resume.json")
         sha = op.cmd(["git", "rev-parse", "HEAD"]).decode().strip()
-        owner = str(op.github_api("users/" + cfg["reviewer"])["id"])
         env = dict(
             os.environ,
             GITHUB_REPOSITORY=repo,
@@ -128,11 +153,16 @@ def main():
         ):
             cli.error("Expected the active reviewed run and owner workstation")
         release.check_owner_review(args.digest, env, op.github_api)
-        release.check_activation(previous, plan["active"])
+        closed = plan.get("reclosure")
+        release.check_activation(
+            previous,
+            plan["active"],
+            reopen_settings_sha=closed["settings_sha"] if closed else None,
+        )
         try:
             if args.operation == "home":
                 evidence = verify_home(
-                    cfg, args.connection, directory, prior, installed
+                    cfg, args.connection, directory, prior, installed, closed
                 )
                 if (
                     evidence["binding"] != plan["active"]["site_revision_binding"]

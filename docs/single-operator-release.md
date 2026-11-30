@@ -74,6 +74,12 @@ Use `gateway-before.json` for the [reviewed gateway and grant rollback](producti
 
 ### Resume a migration that stopped at the activation preview
 
+**If a previous activation opened ingress and then reclosed it after a failed public smoke check**, keep the original production run in `$prior`. Add `--reclosed-run <failed-activation-run-id>` to the workstation **preview** command below. The dispatch inputs it produces bind the recovery to that run’s approved plan and successful closure. Use the new run and approval digest for the home and access commands.
+
+In this state public access is Disabled, the web default is Allow, SCM is Deny and the production settings digest must match the previously approved active settings. Azure what-if can display generated .NET/MySQL defaults, a synthesized access rule, and redacted-before app settings. Both previews compare these with the expected configuration. After a fresh home check, package verification and what-if comparison, the workflow sends one PATCH to the pinned site to set `properties.publicNetworkAccess` to `Enabled`. It leaves the package, web configuration, home and directory intact.
+
+Activation allows up to 180 seconds for initial OAuth discovery. The discovery request can retry a 404 with no build fingerprint during startup. Passing requires a 200, the exact running fingerprint and the canonical MCP resource. A wrong fingerprint stops the check immediately. The smoke log records the fixed probe path, elapsed time, status and fingerprint presence. Subsequent authorization and route probes keep their original status requirements.
+
 Use **Resume verified KnownFaces activation** only when the original production run passed publication and home verification, failed its activation comparison, and skipped opening ingress. The workstation needs the original private recovery directory. GitHub needs that run's reviewed artifact and original owner approval. Both checkouts must be clean, with reviewed release tooling on protected main. The package, home revision and compiled Bicep must match the installed release.
 
 On the trusted Windows workstation, set `$cfg` and `$conn` as above and `$prior` to the interrupted run ID. Install Playwright in the workstation Python environment (`python -m pip install playwright`) and have Microsoft Edge available. Prepare a synthetic snapshot for the access checks, or submit it through the actual connector once discovery opens. Have the owner and an unauthorized test account available for sign-in. No tokens or snapshot IDs go into the dispatch.

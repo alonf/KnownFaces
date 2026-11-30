@@ -56,6 +56,61 @@ def test_package_is_deterministic_source_only():
         assert b"8093" not in archive.read("gateway.cjs")
 
 
+def test_site_only_reopen_verifies_unchanged_web_evidence():
+    site = GROUP + "/providers/Microsoft.Web/sites/fixture"
+    settings = {"KF_EDGE_STATE": "production"}
+    inputs = INPUT | dict(
+        state="production",
+        settings_sha=digest(settings),
+        reopen_settings_sha=digest(settings),
+        production_site_id=site.lower(),
+    )
+    parent = dict(
+        resourceId=site,
+        changeType="Modify",
+        before={"properties": {"publicNetworkAccess": "Disabled"}},
+        after={"properties": {"publicNetworkAccess": "Enabled"}},
+        delta=[
+            {"path": "properties.publicNetworkAccess", "propertyChangeType": "Modify"}
+        ],
+    )
+    web = dict(resourceId=site + "/config/web", changeType="NoChange")
+    props = dict(
+        appSettings=[{"name": "KF_EDGE_STATE", "value": "production"}],
+        ipSecurityRestrictions=[],
+        ipSecurityRestrictionsDefaultAction="Allow",
+        scmIpSecurityRestrictionsDefaultAction="Deny",
+        httpLoggingEnabled=False,
+    )
+
+    def inspect(snapshot):
+        return inspect_plan(
+            {
+                "status": "Succeeded",
+                "changes": [parent, web | dict(before=snapshot, after=snapshot)],
+            },
+            inputs,
+        )
+
+    assert inspect({"properties": props})["active_settings_sha"] == digest(settings)
+    for snapshot in (
+        None,
+        {},
+        {
+            "properties": {
+                k: v for k, v in props.items() if k != "ipSecurityRestrictions"
+            }
+        },
+        {"properties": props | dict(appSettings=[])},
+        {
+            "properties": props
+            | dict(ipSecurityRestrictions=[{"action": "Allow", "priority": 10}])
+        },
+    ):
+        with pytest.raises(ValueError):
+            inspect(snapshot)
+
+
 def test_review_binds_target_and_private_changes_without_rendering_values():
     raw = prediction()
     old = inspect_plan(raw, INPUT)

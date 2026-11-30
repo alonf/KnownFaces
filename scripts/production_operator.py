@@ -226,7 +226,7 @@ def post_receipt(repo, bundle, stage, state, description):
     )
 
 
-def blocked_site(cfg):
+def blocked_site(cfg, *, web_default="Deny"):
     from scripts.azure_release import publication_ingress, azure_cli, run
 
     def arm(*args):
@@ -241,10 +241,8 @@ def blocked_site(cfg):
         )
 
     rid = f"/subscriptions/{cfg['subscription']}/resourceGroups/{cfg['resourceGroup']}/providers/Microsoft.Web/sites/{cfg['siteName']}"
-    if publication_ingress(arm, rid) != ("Disabled", "Deny", "Deny"):
-        raise SystemExit(
-            "Expected blocked public ingress and default-deny web configuration"
-        )
+    if publication_ingress(arm, rid) != ("Disabled", web_default, "Deny"):
+        raise SystemExit("Unexpected public, web or SCM ingress configuration")
 
 
 def verify_publisher_grant(cfg):
