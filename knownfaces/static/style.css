@@ -220,13 +220,251 @@ dialog .notice {
   }
 }
 
-.remote-review #signin, .remote-review #directory > :not(#photo-review) { display: none; }
-#photo-preview { max-width: 100%; }
+.remote-review #signin,
+.remote-review #directory > :not(#photo-review):not(#review-home) {
+  display: none;
+}
+#photo-preview {
+  max-width: 100%;
+}
 
-.photo-frame { position: relative; width: fit-content; max-width: 100%; }
-.photo-frame img { display: block; height: auto; }
-.photo-frame svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-#photo-selection { fill: none; stroke: #ffdc49; stroke-width: 4; vector-effect: non-scaling-stroke; }
-#photo-people button[aria-pressed="true"] { outline: 2px solid currentColor; }
-.photo-frame svg.drawing { pointer-events: auto; touch-action: none; cursor: crosshair; }
-#photo-label[hidden] { display: none; }
+.photo-frame {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+}
+.photo-frame img {
+  display: block;
+  height: auto;
+}
+.photo-frame svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+#photo-selection {
+  fill: none;
+  stroke: #ffdc49;
+  stroke-width: 4;
+  vector-effect: non-scaling-stroke;
+}
+#photo-people button[aria-pressed="true"] {
+  outline: 2px solid currentColor;
+}
+.photo-frame svg.drawing {
+  pointer-events: auto;
+  touch-action: none;
+  cursor: crosshair;
+}
+#photo-label[hidden] {
+  display: none;
+}
+
+/* Review surfaces share the existing app shell and its local navigation. */
+.remote-review {
+  background: #f4f5f1;
+  color: #152824;
+  font-family: "Inter", "Segoe UI", sans-serif;
+}
+.remote-review header {
+  background: #122e28;
+  border-bottom: 3px solid #97caaa;
+}
+.remote-review main {
+  padding-top: clamp(22px, 4vw, 52px);
+  padding-bottom: 48px;
+}
+.remote-review h1 {
+  font-size: clamp(30px, 4vw, 54px);
+  line-height: 1.05;
+  letter-spacing: -0.045em;
+  margin: 16px 0 8px;
+}
+.review-back {
+  font-size: 0.9rem;
+  color: #335d4d;
+  font-weight: 650;
+}
+body:not(.remote-review):not(.local-review) .review-back {
+  display: none;
+}
+#photo-event {
+  color: #45564e;
+  margin: 0 0 24px;
+}
+.review-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 2.2fr) minmax(260px, 1fr);
+  align-items: start;
+  gap: clamp(16px, 3vw, 36px);
+}
+.photo-mat {
+  background: #14221e;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid #273e35;
+}
+.photo-frame {
+  width: 100%;
+}
+.photo-frame img {
+  width: 100%;
+  height: auto;
+}
+#photo-frame-buttons {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.box-marker {
+  position: absolute;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  pointer-events: auto;
+  color: white;
+  padding: 0 3px;
+  font:
+    bold 14px/1.4 "Segoe UI",
+    sans-serif;
+  text-shadow: 0 1px 3px #000;
+  background: transparent;
+  border: 2px solid #d7f7e4c9;
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px #182a2377;
+}
+.box-marker:hover {
+  background: #abdfc526;
+}
+#photo-selection {
+  stroke: #fece70;
+  stroke-width: 3;
+}
+.observation-panel {
+  padding: 20px;
+  background: #fff;
+  border: 1px solid #cdd7cf;
+  border-radius: 14px;
+}
+.observation-panel h2 {
+  font-size: 1.15rem;
+  margin: 0 0 14px;
+}
+#photo-people {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  padding: 0;
+  margin: 0 0 16px;
+}
+#photo-people button {
+  width: 100%;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  text-align: start;
+  background: #f6f8f5;
+}
+#photo-people small {
+  display: block;
+  color: #475c50;
+}
+.obs-number {
+  border-radius: 50%;
+  background: #254639;
+  color: white;
+  min-width: 28px;
+  text-align: center;
+  line-height: 28px;
+}
+#photo-label {
+  padding-top: 14px;
+  border-top: 1px solid #d8ded8;
+  align-items: center;
+  gap: 10px;
+}
+#photo-label label,
+#photo-label input {
+  max-width: 100%;
+}
+#photo-label input {
+  width: 100%;
+}
+#photo-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+#photo-hint {
+  width: 100%;
+  margin: 0;
+  font-size: 0.85rem;
+  color: #40594d;
+}
+#photo-label [type="submit"] {
+  background: #21523d;
+  color: white;
+}
+#dismissed-targets {
+  margin-top: 12px;
+}
+#review-tabs {
+  display: flex;
+  gap: 6px;
+  margin: 22px 0;
+}
+#review-tabs [aria-pressed="true"] {
+  background: #1c4737;
+  color: white;
+}
+#review-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
+  gap: 18px;
+}
+.review-card {
+  display: grid;
+  overflow: hidden;
+  border: 1px solid #c6d4ca;
+  border-radius: 12px;
+  background: white;
+  text-decoration: none;
+  color: #172d22;
+}
+.review-card img {
+  width: 100%;
+  aspect-ratio: 16/10;
+  object-fit: cover;
+  background: #25372f;
+}
+.review-card strong {
+  padding: 12px 14px 0;
+}
+.review-card small {
+  color: #3c5146;
+  padding: 3px 14px 14px;
+}
+.remote-review :focus-visible {
+  outline: 3px solid #a76008;
+  outline-offset: 3px;
+}
+@media (max-width: 760px) {
+  .review-layout {
+    grid-template-columns: 1fr;
+  }
+  .remote-review main {
+    padding-inline: 16px;
+  }
+  .observation-panel {
+    padding: 16px;
+  }
+  .photo-mat {
+    border-radius: 9px;
+  }
+}
+
+.local-review #directory > :not(#photo-review):not(#review-home) {
+  display: none;
+}

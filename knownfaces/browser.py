@@ -3,6 +3,7 @@
 import re
 from pathlib import Path
 from uuid import UUID
+from typing import Literal
 
 import jwt
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
@@ -16,11 +17,11 @@ from .store import Conflict, Missing
 STATIC = Path(__file__).parent / "static"
 UUID_PATH = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 ROUTE = re.compile(
-    rf"/photos(?:/(?:auth|config|{UUID_PATH}))?|/static/(?:app\.js|review-auth\.js|msal-browser\.min\.js|style\.css)|/v1/photo-review/{UUID_PATH}(?:/preview)?"
+    rf"/photos(?:/(?:auth|config|{UUID_PATH}))?|/static/(?:app\.js|review-auth\.js|msal-browser\.min\.js|style\.css)|/v1/photo-review/(?:{UUID_PATH}(?:/preview)?|pages/(?:recent|needs-review)(?:/{UUID_PATH})?)"
 )
 SCOPE = "knownfaces.photo.view"
 LABEL_SCOPE = "knownfaces.label"
-LABEL_ROUTE = re.compile(rf"/v1/photo-review/{UUID_PATH}/label")
+LABEL_ROUTE = re.compile(rf"/v1/photo-review/{UUID_PATH}/(?:label|correct)")
 
 
 class LabelSelection(BaseModel):
@@ -28,8 +29,21 @@ class LabelSelection(BaseModel):
     imageRevision: str = Field(pattern=r"^[a-f0-9]{64}$")
     revision: StrictInt = Field(ge=0)
     ownerLabel: str = Field(min_length=1, max_length=200)
+    faceId: UUID | None = None
+    requestId: UUID | None = None
     personObservationId: UUID | None = None
     box: list[StrictInt] | None = Field(default=None, min_length=4, max_length=4)
+
+
+class Correction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    imageRevision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    revision: StrictInt = Field(ge=0)
+    action: Literal["reject", "dismiss", "undo"]
+    targetId: UUID
+    requestId: UUID
+    candidateId: UUID | None = None
+    replacementName: str | None = Field(default=None, max_length=200)
 
 
 def register(app, policy, store, verifier, audit):
@@ -84,6 +98,21 @@ def register(app, policy, store, verifier, audit):
     def can_label(principal):
         return "label" in review.permissions and LABEL_SCOPE in principal.scopes
 
+    @app.get("/v1/photo-review/pages/{section}")
+    @app.get("/v1/photo-review/pages/{section}/{cursor:uuid}")
+    async def photos(section: str, request: Request, cursor: UUID | None = None):
+        principal = await authorized(request)
+        if isinstance(principal, Response):
+            return principal
+        try:
+            result = await run_in_threadpool(
+                store.recent, owner_id(policy), section, cursor
+            )
+        except Missing:
+            return Response(status_code=404)
+        await run_in_threadpool(audit, principal.actor, "browser_photos", "ok")
+        return result
+
     @app.get("/v1/photo-review/{sid:uuid}")
     @app.get("/v1/photo-review/{sid:uuid}/preview")
     async def snapshot(sid: UUID, request: Request):
@@ -92,7 +121,9 @@ def register(app, policy, store, verifier, audit):
             return principal
         preview = request.url.path.endswith("/preview")
         try:
-            result = await run_in_threadpool(store.read, owner_id(policy), sid, preview)
+            result = await run_in_threadpool(
+                store.read, owner_id(policy), sid, preview, clean=True
+            )
         except Missing:
             return Response(status_code=404)
         await run_in_threadpool(
@@ -107,6 +138,7 @@ def register(app, policy, store, verifier, audit):
             else JSONResponse(dict(result, canLabel=can_label(principal)))
         )
 
+    @app.post("/v1/photo-review/{sid:uuid}/correct")
     @app.post("/v1/photo-review/{sid:uuid}/label")
     async def save_label(sid: UUID, request: Request):
         principal = await authorized(request)
@@ -117,34 +149,69 @@ def register(app, policy, store, verifier, audit):
             return Response(status_code=403)
         if request.headers.get("origin") not in (None, review.app_origin):
             return Response(status_code=403)
-        if (
-            request.headers.get("content-type", "").split(";")[0].lower()
-            != "application/json"
-        ):
-            return Response(status_code=415)
-        body = bytearray()
-        async for chunk in request.stream():
-            if len(body) + len(chunk) > 8192:
-                return Response(status_code=413)
-            body.extend(chunk)
-        try:
-            edit = LabelSelection.model_validate_json(body)
+        response = await write_review(store, owner_id(policy), sid, request)
+        operation = (
+            "browser_correct"
+            if request.url.path.endswith("/correct")
+            else "browser_label"
+        )
+        await run_in_threadpool(
+            audit,
+            principal.actor,
+            operation,
+            "ok" if response.status_code == 200 else "error",
+        )
+        return response
+
+
+async def write_review(store, actor, sid, request):
+    if (
+        request.headers.get("content-type", "").split(";")[0].lower()
+        != "application/json"
+    ):
+        return Response(status_code=415)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 8192:
+            return Response(status_code=413)
+        body.extend(chunk)
+    try:
+        if request.url.path.endswith("/correct"):
+            change = Correction.model_validate_json(body)
             result = await run_in_threadpool(
-                store.change,
-                owner_id(policy),
+                store.edit,
+                actor,
                 str(sid),
-                edit.imageRevision,
-                str(edit.personObservationId) if edit.personObservationId else None,
-                edit.box,
-                edit.revision,
-                edit.ownerLabel,
+                change.imageRevision,
+                str(change.targetId),
+                change.revision,
+                change.action,
                 True,
+                name=change.replacementName,
+                candidate=str(change.candidateId) if change.candidateId else None,
+                request_id=str(change.requestId),
             )
-        except Missing:
-            return Response(status_code=404)
-        except Conflict:
-            return Response(status_code=409)
-        except ValueError:
-            return Response(status_code=422)
-        await run_in_threadpool(audit, principal.actor, "browser_label", "ok")
-        return JSONResponse(dict(result, canLabel=True))
+            return JSONResponse(dict(result, canLabel=True))
+        edit = LabelSelection.model_validate_json(body)
+        if edit.faceId and edit.personObservationId:
+            raise ValueError("Select one target")
+        target = edit.personObservationId or edit.faceId
+        result = await run_in_threadpool(
+            store.change,
+            actor,
+            str(sid),
+            edit.imageRevision,
+            str(target) if target else None,
+            edit.box,
+            edit.revision,
+            edit.ownerLabel,
+            True,
+            request_id=str(edit.requestId) if edit.requestId else None,
+        )
+    except Missing:
+        return Response(status_code=404)
+    except Conflict:
+        return Response(status_code=409)
+    except ValueError:
+        return Response(status_code=422)
+    return JSONResponse(dict(result, canLabel=True))

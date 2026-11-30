@@ -41,3 +41,16 @@ Synthetic PNG (base64):
 ```text
 iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAMklEQVR4nO3NMQEAIBCAQLR/5zcCLr9xAeDAsOmu1mnwoYFqoBqoBqqBaqAaqAaqAeYBocYBP5Hq2DUAAAAASUVORK5CYII=
 ```
+
+## Reviewing and correcting observations
+
+Open the app URL from `knownfaces_app` for the owner's Needs review and Recent collections. Follow the individual `reviewUrl` to return to the saved photo after sign-in. Each numbered region has an equivalent keyboard-selectable row. A face without a linked body has its own row.
+
+- **Name or correct** saves an owner-provided label using `label_person`. A unique exact name in the authorized gallery may attribute the sighting to that identity. A new or ambiguous name stays an observation label.
+- **Wrong match** uses `correct_photo_observation` with `reject` and the displayed candidate ID. Leave the replacement name empty for Unknown, or enter the owner's correction. **Not a person** uses `dismiss` for just the selected region and its linked face.
+- **Undo correction** reverses the latest active edit on that target. Open **Dismissed observations** to restore a hidden region. MCP callers use the dismissed target ID and its current revision.
+- Refresh the exact snapshot after a conflict. Supply the same request ID on network retries. Read the effective `result` and `identity` for each person and each unlinked face. The raw model evidence and edit journal stay on the home host. The service reconciles the distinct supported identities for that snapshot in the same transaction as the edit.
+
+The release adds two home SQLite tables and an index for review pagination. On first access it reconciles prior photo sightings from saved observations. Back up the gallery before an approved future rollout. Browser viewing still requires the dedicated view scope, and correcting also requires the owner's label scope. The gateway permits only the exact owner page-list reads and per-snapshot correction POST in addition to the existing review routes.
+
+The PR workflow publishes the desktop, mobile and home screenshots and the actual MCP input schemas in the `synthetic-photo-review` artifact. The rendered test substitutes the external Entra client and uses signed fixture tokens against the real application routes.

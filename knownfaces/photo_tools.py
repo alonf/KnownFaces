@@ -3,7 +3,7 @@
 import base64
 import asyncio
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from mcp import types
@@ -23,7 +23,7 @@ Use your durable delivery key for the source event, including on a network error
 your normal urgent path immediately, even if KnownFaces is offline. Never use recognition to operate a gate or an alarm.
 Report model matches as suggestions, lookup failures as unavailable, and timeouts as pending. If the submitted photo shows
 a person but the detector found none, say no usable face. Late results are available on request in the review app.
-Labels are owner assertions. Before a label or correction, resolve the exact snapshot and selection. If ambiguous,
+For identification, send only the exact event JPEG if useful. Report each effective identity by its name, no_match as Unknown, no_usable_face as No usable face, and failed or pending as Recognition unavailable. Include unlinked faces once. Use correct_photo_observation for a wrong candidate, a non-person detection, or undo. Name a replacement only when the owner supplied it. Labels are owner assertions. Before a label or correction, resolve the exact snapshot and selection. If ambiguous,
 display preview_photo and ask which numbered person. For a missed detection use a box in the original oriented
 pixel coordinates, scaling from the displayed image. Never infer consent to enroll from a request to label a person."""
 
@@ -34,6 +34,7 @@ SCOPES = {
     "review_photo": "knownfaces.read",
     "preview_photo": "knownfaces.read",
     "label_person": "knownfaces.label",
+    "correct_photo_observation": "knownfaces.label",
     "enroll_face": "knownfaces.enroll",
     "prepare_photo_alert": "knownfaces.intake",
     "photo_alert_delivery": "knownfaces.intake",
@@ -51,8 +52,7 @@ def register(tool, base, policy):
     def app_link() -> dict[str, Any]:
         """Return the owner's KnownFaces app link and required network."""
         return {
-            "appUrl": settings.app_origin
-            + ("/photos" if settings.network == "internet" else ""),
+            "appUrl": settings.app_origin + "/photos",
             "networkRequirement": settings.network,
         }
 
@@ -170,7 +170,12 @@ def register(tool, base, policy):
             or not policy.recognize_enabled
         ):
             if "people" in result:
-                result.update(people=[], status="failed")
+                result.update(
+                    people=[],
+                    unlinkedFaces=[],
+                    status="failed",
+                    description="Recognition unavailable",
+                )
         return result
 
     @tool("review_photo")
@@ -207,17 +212,50 @@ def register(tool, base, policy):
         ownerLabel: str | None,
         personObservationId: UUID | None = None,
         box: list[StrictInt] | None = None,
+        faceId: UUID | None = None,
+        requestId: UUID | None = None,
     ) -> dict[str, Any]:
         """Save only an explicit owner label, or null to remove it. Select exactly one observation ID or pixel box. Use revision 0 for a new box. If ambiguous show preview and ask before calling."""
+        if faceId and personObservationId:
+            raise ValueError("Select one person or unlinked face")
+        target = personObservationId or faceId
         return store.change(
             actor(ctx),
             str(snapshotId),
             imageRevision,
-            str(personObservationId) if personObservationId else None,
+            str(target) if target else None,
             box,
             revision,
             ownerLabel,
             ownerApproved,
+            request_id=str(requestId) if requestId else None,
+        )
+
+    @tool("correct_photo_observation")
+    def correct(
+        ctx: Context,
+        snapshotId: UUID,
+        imageRevision: str,
+        targetId: UUID,
+        revision: StrictInt,
+        action: Literal["reject", "dismiss", "undo"],
+        ownerApproved: bool,
+        requestId: UUID,
+        candidateId: UUID | None = None,
+        replacementName: str | None = None,
+    ) -> dict[str, Any]:
+        """Reject the displayed model candidate (pass its candidateId and optional owner-provided replacementName), dismiss a non-person detection, or undo the latest edit. Use a personObservationId or an unlinked faceId as targetId. Read the exact snapshot first and ask only when ambiguous. Repeat an identical request with the same requestId."""
+        return store.edit(
+            actor(ctx),
+            str(snapshotId),
+            imageRevision,
+            str(targetId),
+            revision,
+            action,
+            ownerApproved,
+            name=replacementName,
+            candidate=str(candidateId) if candidateId else None,
+            request_id=str(requestId),
         )
 
     @tool("enroll_face")

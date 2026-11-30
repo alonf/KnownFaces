@@ -7,3 +7,8 @@
 - [ ] 1.6 After separate approval, transfer and retry one event-matched still through the agent using its Ring permission and separate KnownFaces intake permission.
 - [x] 1.7 Prepare the production review projection, browser identity configuration and protected gateway release.
 - [ ] 1.8 After independent review and approved rollout, verify cellular sign-in, denied unauthorized access and live labeling.
+
+## 2. Observation review
+- [x] 2.1 Implement effective observations, undo, retries and sighting reconciliation for MCP and browser.
+- [x] 2.2 Redesign the existing photo screen and implement a protected paginated review home.
+- [ ] 2.3 Verify synthetic workflows and publish review evidence, MCP schemas and acceptance steps in the PR.

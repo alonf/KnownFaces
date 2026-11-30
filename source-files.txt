@@ -18,6 +18,7 @@ deploy/Caddyfile.example
 deploy/policy.example.json
 deploy/remote.compose.yaml
 docs/azure-operations.md
+docs/photo-review-mcp.json
 docs/photo-review.md
 docs/production-deployment.md
 docs/production-photo-release.md
@@ -129,6 +130,7 @@ tests/test_installed_dispatch.py
 tests/test_loader.py
 tests/test_mixed.py
 tests/test_release.py
+tests/test_photo_screen.py
 tests/test_remote.py
 tests/test_resume_activation.py
 tests/test_ring.py

@@ -130,13 +130,19 @@ class RemoteStore(Store):
                     db.execute(
                         """SELECT p.camera,p.captured FROM ring_sightings s JOIN ring_photos p ON p.id=s.snapshot
                     WHERE s.person=? AND p.owner=? AND p.location=p.owner AND p.expires>? AND p.captured>=? AND p.captured<?
-                    AND p.camera IN (SELECT key FROM json_each(?)) ORDER BY p.captured,p.id LIMIT 1001""",
+                    AND p.id NOT IN (SELECT value FROM json_each(?)) AND p.camera IN (SELECT key FROM json_each(?)) ORDER BY p.captured,p.id LIMIT 1001""",
                         (
                             str(person),
                             owner_id(self.policy),
                             timestamp(),
                             lo,
                             hi,
+                            json.dumps(
+                                [
+                                    str(s)
+                                    for s in self.policy.photo_review.revoked_snapshots
+                                ]
+                            ),
                             json.dumps(cameras),
                         ),
                     )

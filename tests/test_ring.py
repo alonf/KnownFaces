@@ -141,7 +141,10 @@ def test_event_lifecycle(flow, tmp_path):
     import json
 
     invoke, ui, db, policyfile = flow
-    assert invoke("knownfaces_app", {})["appUrl"] == "https://review.example.invalid"
+    assert (
+        invoke("knownfaces_app", {})["appUrl"]
+        == "https://review.example.invalid/photos"
+    )
 
     def submit(event, scope=None):
         args = ("submit_photo", upload(event))
@@ -210,7 +213,7 @@ def test_event_lifecycle(flow, tmp_path):
             for t in ("ring_photos", "samples", "deliveries")
         ] == [1, 1, 0]
     with db.connection() as sql:
-        assert sql.execute("SELECT count(*) FROM ring_sightings").fetchone()[0] == 0
+        assert sql.execute("SELECT count(*) FROM ring_sightings").fetchone()[0] == 1
     next_photo = submit("two")
     assert next_photo["status"] == "match"
     invoke("analyze_photo", {"snapshotId": next_photo["snapshotId"]})
@@ -225,7 +228,7 @@ def test_event_lifecycle(flow, tmp_path):
     )
     assert len(history["observations"]) == 1
     with db.connection() as sql:
-        assert sql.execute("SELECT count(*) FROM ring_sightings").fetchone()[0] == 1
+        assert sql.execute("SELECT count(*) FROM ring_sightings").fetchone()[0] == 2
     policy = json.loads(policyfile.read_text())
     policy["photo_review"] = None
     policyfile.write_text(json.dumps(policy))
@@ -752,3 +755,245 @@ def test_browser_labels_pending_photo_without_recognition(flow, monkeypatch):
         for table in ("people", "samples", "ring_refs", "ring_sightings"):
             assert sql.execute("SELECT count(*) FROM " + table).fetchone()[0] == 0
         assert sql.execute("SELECT count(*) FROM ring_changes").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("transport", ["browser", "mcp"])
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_correct_two_matches_and_history(flow, transport, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
+
+    invoke, _, store, path = flow
+    policy = RemotePolicy.load(path)
+    seed = invoke("submit_photo", upload("two"))
+    for item, name in zip(seed["people"], ["Fixture A", "Fixture B"]):
+        common = dict(
+            snapshotId=seed["snapshotId"],
+            imageRevision=seed["imageRevision"],
+            personObservationId=item["personObservationId"],
+            ownerApproved=True,
+        )
+        invoke("label_person", dict(common, revision=0, ownerLabel=name))
+        assert "error" not in invoke(
+            "enroll_face", dict(common, revision=1, subjectOptedIn=True)
+        )
+    with store.connection() as db:
+        ids = dict(db.execute("SELECT full_name,id FROM people"))
+    candidate = ids["Fixture A"]
+    monkeypatch.setattr(
+        photo_store.PhotoStore,
+        "matches",
+        lambda self, db, faces: {i: (candidate, 0.97) for i in range(len(faces))},
+    )
+    saved = invoke("submit_photo", upload("two") | {"eventId": "target"})
+    sid = saved["snapshotId"]
+    url = "/v1/photo-review/" + sid
+    a, b = saved["people"]
+    view = "knownfaces.photo.view"
+
+    def headers(scopes):
+        return {
+            "Authorization": "Bearer "
+            + invoke.token(scopes, azp=str(policy.photo_review.browser_client_id))
+        }
+
+    def edit(payload, writable=True):
+        if transport == "browser":
+            return invoke.http.post(
+                url + "/correct",
+                json=payload,
+                headers=headers(view + (" knownfaces.label" if writable else "")),
+            )
+        result = invoke(
+            "correct_photo_observation",
+            dict(payload, snapshotId=sid, ownerApproved=True),
+            scope="knownfaces.label" if writable else "knownfaces.read",
+        )
+        return None if "error" in result else result
+
+    def args(item, action, **extra):
+        return dict(
+            targetId=item["personObservationId"],
+            revision=item["revision"],
+            action=action,
+            requestId=str(uuid4()),
+            imageRevision=saved["imageRevision"],
+            **extra,
+        )
+
+    def read():
+        return invoke.http.get(url, headers=headers(view)).json()
+
+    def supported():
+        with store.connection() as db:
+            return {
+                r[0]
+                for r in db.execute(
+                    "SELECT person FROM ring_sightings WHERE snapshot=?", (sid,)
+                )
+            }
+
+    def success(response):
+        return response is not None and (
+            transport == "mcp" or response.status_code == 200
+        )
+
+    reject = args(a, "reject", candidateId=candidate)
+    denied = edit(reject, False)
+    assert denied is None or denied.status_code == 403
+    assert supported() == {candidate} and read()["people"] == saved["people"]
+    assert success(edit(reject)) and success(edit(reject))
+    assert read()["people"][0]["result"] == "no_match" and supported() == {candidate}
+    assert not success(edit(reject | {"replacementName": "Conflict"}))
+    dismissed = args(b, "dismiss")
+    assert success(edit(dismissed))
+    assert len(read()["people"]) == len(read()["faces"]) == 1 and not supported()
+    now = datetime.now(UTC)
+
+    def history(subject):
+        return invoke(
+            "visit_history",
+            dict(
+                subject=subject,
+                start=(now - timedelta(hours=1)).isoformat(),
+                end=(now + timedelta(hours=1)).isoformat(),
+            ),
+        )
+
+    assert history(candidate)["interpretation"] == "no_observations_in_window"
+    assert read()["status"] == "no_match"
+    assert invoke("analyze_photo", {"snapshotId": sid})["people"] == read()["people"]
+    assert not supported()
+    alert = invoke(
+        "prepare_photo_alert",
+        dict(
+            snapshotId=sid,
+            personVisible=True,
+            photoAvailableAt=datetime.now(UTC).isoformat(),
+            eventReceivedAt=datetime.now(UTC).isoformat(),
+        ),
+    )
+    assert alert["status"] == "no_match" and alert["people"] == read()["people"]
+    assert success(edit(args(read()["people"][0], "undo")))
+    assert supported() == {candidate}
+    corrected = args(
+        read()["people"][0],
+        "reject",
+        candidateId=candidate,
+        replacementName="Fixture B",
+    )
+    rival = corrected | {"requestId": str(uuid4())}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(success(x) for x in pool.map(edit, [corrected, rival])) == [
+            False,
+            True,
+        ]
+    assert supported() == {ids["Fixture B"]}
+    assert history(ids["Fixture B"])["interpretation"] == "last_seen"
+    assert history(candidate)["interpretation"] == "no_observations_in_window"
+    assert read()["people"][0]["identity"] == {
+        "personId": ids["Fixture B"],
+        "name": "Fixture B",
+    }
+    restore = args(b, "undo") | {"revision": read()["dismissed"][0]["revision"]}
+    assert success(edit(restore)) and supported() == {candidate, ids["Fixture B"]}
+    assert invoke("review_photo", {"snapshotId": sid})["people"] == read()["people"]
+    assert read()["people"][1]["personObservationId"] == b["personObservationId"]
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM ring_refs").fetchone()[0] == 2
+        raw = db.execute(
+            "SELECT face_results FROM ring_photos WHERE id=?", (sid,)
+        ).fetchone()[0]
+        assert candidate in raw and ids["Fixture B"] not in raw
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_unlinked_face_and_owner_pages(flow, monkeypatch):
+    from uuid import uuid4
+
+    invoke, _, store, path = flow
+    policy = RemotePolicy.load(path)
+    monkeypatch.setattr(
+        photo_store, "body_boxes", lambda im: [[0, 0, 100, 160], [5, 5, 110, 170]]
+    )
+    saved = invoke("submit_photo", upload("face"))
+    face = saved["faces"][0]
+    assert face["personObservationId"] is None
+    args = dict(
+        snapshotId=saved["snapshotId"],
+        imageRevision=saved["imageRevision"],
+        ownerApproved=True,
+        targetId=face["faceId"],
+        action="dismiss",
+        revision=0,
+        requestId=str(uuid4()),
+    )
+    result = invoke("correct_photo_observation", args)
+    assert not result["faces"] and result["people"] == saved["people"]
+    result = invoke(
+        "correct_photo_observation",
+        args | dict(action="undo", revision=1, requestId=str(uuid4())),
+    )
+    assert result["faces"][0]["faceId"] == face["faceId"]
+    assert (
+        invoke(
+            "label_person",
+            dict(
+                snapshotId=saved["snapshotId"],
+                faceId=face["faceId"],
+                ownerApproved=True,
+                imageRevision=saved["imageRevision"],
+                revision=2,
+                ownerLabel="Fixture visitor",
+            ),
+        )["faces"][0]["result"]
+        == "confirmed"
+    )
+    with store.connection() as db:
+        assert not db.execute("SELECT 1 FROM people").fetchone()
+    pages = "/v1/photo-review/pages/recent"
+    auth = {
+        "Authorization": "Bearer "
+        + invoke.token(
+            "knownfaces.photo.view", azp=str(policy.photo_review.browser_client_id)
+        )
+    }
+    assert invoke.http.get(pages).status_code == 401
+    for i in range(13):
+        invoke(
+            "submit_photo",
+            upload("back") | dict(eventId="page-" + str(i), recognize=False),
+        )
+    first = invoke.http.get(pages, headers=auth).json()
+    second = invoke.http.get(pages + "/" + first["next"], headers=auth).json()
+    assert (
+        len(first["items"]) == 12 and len(second["items"]) == 2 and not second["next"]
+    )
+    assert len({p["snapshotId"] for p in first["items"] + second["items"]}) == 14
+    assert invoke.http.get(pages + "?all=1", headers=auth).status_code == 404
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_review_home_excludes_revoked_expired_and_foreign(flow):
+    from uuid import UUID
+
+    invoke, _, store, path = flow
+    policy = RemotePolicy.load(path)
+    ids = [
+        invoke("submit_photo", upload(str(i)) | {"recognize": False})["snapshotId"]
+        for i in range(4)
+    ]
+    with store.connection(write=True) as db:
+        db.execute("UPDATE ring_photos SET expires='2000' WHERE id=?", (ids[1],))
+        db.execute("UPDATE ring_photos SET owner='other' WHERE id=?", (ids[2],))
+    policy = policy.model_copy(
+        update={
+            "photo_review": policy.photo_review.model_copy(
+                update={"revoked_snapshots": frozenset([UUID(ids[3])])}
+            )
+        }
+    )
+    photos = photo_store.PhotoStore(store.path, store.vision, policy)
+    for section in ("recent", "needs-review"):
+        page = photos.recent(photo_store.owner_id(policy), section)
+        assert [item["snapshotId"] for item in page["items"]] == [ids[0]]

@@ -26,15 +26,22 @@ jobs:
         shell: bash
         run: |
           python -m venv "$RUNNER_TEMP/kf-venv"
-          "$RUNNER_TEMP/kf-venv/bin/pip" install -r requirements.txt pytest==9.2.0 PyYAML==6.0.3
+          "$RUNNER_TEMP/kf-venv/bin/pip" install -r requirements.txt pytest==9.2.0 PyYAML==6.0.3 playwright==1.65.2
           echo "$RUNNER_TEMP/kf-venv/bin" >> "$GITHUB_PATH"
           npm install --prefix "$RUNNER_TEMP/kf-npm" @fission-ai/openspec@2.1.1
           echo "$RUNNER_TEMP/kf-npm/node_modules/.bin" >> "$GITHUB_PATH"
           bash scripts/install-bicep.sh
       - run: python -m scripts.ci
         env:
+          KF_REVIEW_SCREENSHOTS: ${{ runner.temp }}/photo-review-evidence
           KF_COMPAT_BASE: ${{ vars.KF_COMPAT_BASE }}
           KF_CI_OUTPUT: ${{ github.event_name == 'push' && github.ref_protected && github.ref == 'refs/heads/main' && format('{0}/edge', runner.temp) || '' }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-photo-review
+          path: ${{ runner.temp }}/photo-review-evidence
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: github.event_name == 'push' && github.ref_protected && github.ref == 'refs/heads/main'
         with:
