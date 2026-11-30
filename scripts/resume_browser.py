@@ -72,55 +72,91 @@ PROBE = r"""async ({sid, origin, expectedOwner, owner, gateway}) => {
 }"""
 
 
+class SignInWindowClosed(Exception):
+    """Edge closed while waiting for interactive sign-in, before the access probe."""
+
+
+def probe_account(browser, origin, sid, gateway, expected_owner, owner):
+    with browser.new_context(accept_downloads=False) as ctx:
+        if not owner:
+            # Only replace the workstation's sign-in bootstrap. Azure, Entra and both
+            # protected resource requests continue to use their real HTTPS endpoints.
+            ctx.route(
+                origin + "/static/review-auth.js",
+                lambda r: r.fulfill(
+                    content_type="application/javascript", body=NEGATIVE_SIGN_IN
+                ),
+            )
+        page = ctx.new_page()
+        # Only proceed once the real app's authenticated metadata GET has returned.
+        # A redirect, sign-in failure or blank page cannot pass the check.
+        ready = """({origin,path}) => location.origin===origin &&
+                    location.pathname===path && performance.getEntriesByType('resource').some(
+                    e => new URL(e.name).pathname==='/v1/photo-review/'+path.split('/').pop())"""
+        if not owner:
+            ready = """({origin}) => location.origin===origin && location.pathname==='/photos/auth'
+                        && document.documentElement.dataset.testSignedIn==='true'"""
+        try:
+            page.goto(origin + "/photos/" + sid, wait_until="domcontentloaded")
+            page.wait_for_function(
+                ready,
+                arg={"origin": origin, "path": "/photos/" + sid},
+                timeout=240000,
+            )
+        except Exception as exc:
+            if str(exc).partition("\n")[0].endswith(
+                "Target page, context or browser has been closed"
+            ) and (page.is_closed() or not browser.is_connected()):
+                raise SignInWindowClosed from exc
+            raise
+        return page.evaluate(
+            PROBE,
+            dict(
+                sid=sid,
+                origin=origin,
+                owner=owner,
+                expectedOwner=expected_owner,
+                gateway=gateway,
+            ),
+        )
+
+
 def verify_access(cfg, snapshot, gateway):
     from playwright.sync_api import sync_playwright
 
     origin = "https://" + cfg["siteName"] + ".azurewebsites.net"
     sid = str(UUID(snapshot))
     with sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="msedge", headless=False)
+        retried = False
         for owner in (True, False):
-            label = "authorized owner" if owner else "unauthorized account"
-            print(
-                "Sign in as the " + label + " in the new private browser window.",
-                flush=True,
-            )
-            with browser.new_context(accept_downloads=False) as ctx:
-                if not owner:
-                    # Only replace the workstation's sign-in bootstrap. Azure, Entra and both
-                    # protected resource requests continue to use their real HTTPS endpoints.
-                    ctx.route(
-                        origin + "/static/review-auth.js",
-                        lambda r: r.fulfill(
-                            content_type="application/javascript", body=NEGATIVE_SIGN_IN
-                        ),
+            label = "authorized owner" if owner else "unauthorized test account"
+            while True:
+                print(
+                    f"Sign in as the {label}. Leave Edge open until both reads finish.",
+                    flush=True,
+                )
+                browser = driver.chromium.launch(channel="msedge", headless=False)
+                try:
+                    credential = probe_account(
+                        browser,
+                        origin,
+                        sid,
+                        gateway,
+                        cfg["authorizedUser"].lower(),
+                        owner,
                     )
-                page = ctx.new_page()
-                page.goto(origin + "/photos/" + sid, wait_until="domcontentloaded")
-                # Only proceed once the real app's authenticated metadata GET has returned.
-                # A redirect, sign-in failure or blank page cannot pass the check.
-                ready = """({origin,path}) => location.origin===origin &&
-                    location.pathname===path && performance.getEntriesByType('resource').some(
-                    e => new URL(e.name).pathname==='/v1/photo-review/'+path.split('/').pop())"""
-                if not owner:
-                    ready = """({origin}) => location.origin===origin && location.pathname==='/photos/auth'
-                        && document.documentElement.dataset.testSignedIn==='true'"""
-                page.wait_for_function(
-                    ready,
-                    arg={"origin": origin, "path": "/photos/" + sid},
-                    timeout=240000,
-                )
-                credential = page.evaluate(
-                    PROBE,
-                    dict(
-                        sid=sid,
-                        origin=origin,
-                        owner=owner,
-                        expectedOwner=cfg["authorizedUser"].lower(),
-                        gateway=gateway,
-                    ),
-                )
+                    break
+                except SignInWindowClosed:
+                    if retried:
+                        raise
+                    retried = True
+                    print(
+                        "Sign-in window closed. Opening a fresh window for the same account.",
+                        flush=True,
+                    )
+                finally:
+                    if browser.is_connected():
+                        browser.close()
             print(
                 f"Both photo reads verified for {label} using {credential}", flush=True
             )
-        browser.close()

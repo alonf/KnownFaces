@@ -551,6 +551,32 @@ def test_reclosure_requires_prior_approved_run_and_successful_emergency_close(
         check()
     statuses[:] = [dict(context=context.replace("/access/", "/home/"), state="success")]
     assert check()["settings_sha"] == "c" * 64
+    interrupted = dict(
+        context=context,
+        state="failure",
+        creator={"id": 17},
+        description=resume.INTERRUPTED_SIGN_IN,
+    )
+    receipt_log = timeout.replace(
+        b"Timed out waiting for the trusted workstation",
+        b"Workstation failed or posted conflicting receipts",
+    )
+    for log in (timeout, receipt_log):
+        statuses[:] = [interrupted]
+        assert check()["settings_sha"] == "c" * 64
+        for invalid in (
+            [interrupted | {"creator": {"id": 18}}],
+            [interrupted | {"description": "Trusted workstation verification failed"}],
+            [interrupted | {"state": "success"}],
+            [interrupted] + [dict(context="other")] * 99 + [interrupted],
+        ):
+            statuses[:] = invalid
+            with pytest.raises(SystemExit, match="reclosure"):
+                check()
+    statuses.clear()
+    with pytest.raises(SystemExit, match="reclosure"):
+        check()
+    log = timeout
     # The access wait still needs the fingerprint check to have passed and the reclose to succeed.
     steps["Verify running fingerprint and anonymous denial"] = "failure"
     with pytest.raises(SystemExit, match="reclosure"):
@@ -559,3 +585,116 @@ def test_reclosure_requires_prior_approved_run_and_successful_emergency_close(
     steps["Reclose ingress on failed or incomplete activation"] = "failure"
     with pytest.raises(SystemExit, match="reclosure"):
         check()
+
+
+def test_legacy_interruption_is_bound_to_one_immutable_status():
+    from scripts.resume_activation import reviewed_legacy_interruption
+
+    row = dict(
+        id=60200129583,
+        description="Trusted workstation verification failed",
+        context="knownfaces/46399415037/access/b878de1f12cfd7486bbafc7ab94e092a05f84e9398cfdc17e7fb248fb004ed9a",
+    )
+    assert reviewed_legacy_interruption("alonf/KnownFaces", row)
+    assert not reviewed_legacy_interruption("other/repo", row)
+    for changes in ({"id": 2}, {"context": "other"}, {"description": "Access denied"}):
+        assert not reviewed_legacy_interruption("alonf/KnownFaces", row | changes)
+
+
+def test_private_browser_binds_deadline_to_active_access_step():
+    from scripts.resume_operator import access_deadline
+
+    smoke = {
+        "name": "Verify running fingerprint and anonymous denial",
+        "conclusion": "success",
+        "completed_at": "2026-11-30T10:00:00Z",
+    }
+    wait = {
+        "name": "Wait for authenticated and unauthorized access checks",
+        "status": "in_progress",
+        "started_at": "2026-11-30T10:00:01Z",
+    }
+    job = {"name": "activate", "status": "in_progress", "steps": [smoke, wait]}
+    assert access_deadline([job]).isoformat() == "2026-11-30T10:20:01+00:00"
+    wait["status"] = "pending"
+    assert access_deadline([job]).isoformat() == "2026-11-30T10:20:00+00:00"
+    wait["status"] = "completed"
+    with pytest.raises(SystemExit):
+        access_deadline([job])
+    wait["status"] = "in_progress"
+    smoke["conclusion"] = "failure"
+    with pytest.raises(SystemExit):
+        access_deadline([job])
+
+
+def test_only_window_closure_before_probe_is_an_interrupted_signin():
+    from unittest.mock import MagicMock
+    from scripts.resume_browser import probe_account, SignInWindowClosed
+
+    browser = MagicMock()
+    page = browser.new_context.return_value.__enter__.return_value.new_page.return_value
+    closed = RuntimeError("Target page, context or browser has been closed")
+    page.wait_for_function.side_effect = closed
+    page.is_closed.return_value = True
+    args = (browser, "https://site", "synthetic", "gateway", "owner", True)
+    page.goto.side_effect = RuntimeError(
+        "Page.goto: Target page, context or browser has been closed\nCall log:\n  - navigating"
+    )
+    with pytest.raises(SignInWindowClosed):
+        probe_account(*args)
+    page.wait_for_function.assert_not_called()
+    page.evaluate.assert_not_called()
+    page.goto.side_effect = None
+    with pytest.raises(SignInWindowClosed):
+        probe_account(*args)
+    page.evaluate.assert_not_called()
+    page.wait_for_function.side_effect = RuntimeError("Timeout")
+    with pytest.raises(RuntimeError, match="Timeout"):
+        probe_account(*args)
+    page.wait_for_function.side_effect = None
+    page.evaluate.side_effect = closed
+    with pytest.raises(RuntimeError, match="Target page"):
+        probe_account(*args)
+
+
+@pytest.mark.parametrize(
+    "outcomes,roles,raised",
+    [
+        (["closed", "ok", "ok"], [True, True, False], None),
+        (["ok", "closed", "ok"], [True, False, False], None),
+        (["closed", "closed"], [True, True], "closed"),
+        (["closed", "ok", "closed"], [True, True, False], "closed"),
+        (["ok", "denial failed"], [True, False], "denial failed"),
+    ],
+)
+def test_browser_retries_only_interrupted_signin(monkeypatch, outcomes, roles, raised):
+    import sys
+    from unittest.mock import MagicMock
+    from scripts import resume_browser as verifier
+
+    playwright = MagicMock()
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", playwright)
+    probe = MagicMock(
+        side_effect=[
+            verifier.SignInWindowClosed()
+            if result == "closed"
+            else RuntimeError(result)
+            if result != "ok"
+            else result
+            for result in outcomes
+        ]
+    )
+    monkeypatch.setattr(verifier, "probe_account", probe)
+    args = (
+        {"siteName": "site", "authorizedUser": "owner"},
+        "00000000-0000-4000-8000-000000000001",
+        "fingerprint",
+    )
+    if raised:
+        with pytest.raises(
+            verifier.SignInWindowClosed if raised == "closed" else RuntimeError
+        ):
+            verifier.verify_access(*args)
+    else:
+        verifier.verify_access(*args)
+    assert [call.args[-1] for call in probe.call_args_list] == roles

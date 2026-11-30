@@ -14,6 +14,20 @@ from scripts.azure_release import digest
 from scripts.release_identity_gate import github_api
 
 WORKFLOW = ".github/workflows/resume-activation.yml"
+INTERRUPTED_SIGN_IN = "Sign-in window closed before access probe"
+RECEIPT_WINDOW_SECONDS = 1200
+
+
+# This original verifier emitted only a generic failure. Its operator traceback
+# stopped in the owner sign-in wait. Bind that incident to its immutable status.
+def reviewed_legacy_interruption(repo, row):
+    return (
+        repo == "alonf/KnownFaces"
+        and row.get("id") == 60200129583
+        and row["context"]
+        == "knownfaces/46399415037/access/b878de1f12cfd7486bbafc7ab94e092a05f84e9398cfdc17e7fb248fb004ed9a"
+        and row.get("description") == "Trusted workstation verification failed"
+    )
 
 
 def download(repo, run, name, directory):
@@ -76,13 +90,7 @@ RECLOSED_AFTER_UNANSWERED_ACCESS = {
 }
 
 
-def reclosed_after_failed_check(repo, run, opened, steps, job_id):
-    """True when the activation reclosed after a failed smoke check, or after an
-    access wait that ended with no workstation receipt at all (a timeout).
-
-    An access receipt of any state means the workstation reported a result; a
-    failed or conflicting access check is not a recoverable closure.
-    """
+def reclosed_after_failed_check(repo, run, opened, steps, job_id, owner):
     if all(steps.get(k) == v for k, v in RECLOSED_AFTER_SMOKE.items()):
         return True
     if any(steps.get(k) != v for k, v in RECLOSED_AFTER_UNANSWERED_ACCESS.items()):
@@ -90,23 +98,39 @@ def reclosed_after_failed_check(repo, run, opened, steps, job_id):
     log = subprocess.check_output(
         ["gh", "run", "view", "--repo", repo, "--job", str(job_id), "--log-failed"]
     )
-    if not re.search(
-        rb"(?m)^activate\tWait for authenticated and unauthorized access checks\t"
-        rb"[0-9T:.\-]+Z Timed out waiting for the trusted workstation\r?$",
-        log,
-    ):
+    prefix = rb"(?m)^activate\tWait for authenticated and unauthorized access checks\t[0-9T:.\-]+Z "
+    timed_out = re.search(
+        prefix + rb"Timed out waiting for the trusted workstation\r?$", log
+    )
+    failed_receipt = re.search(
+        prefix + rb"Workstation failed or posted conflicting receipts\r?$", log
+    )
+    if not (timed_out or failed_receipt):
         return False
     context = release.receipt_context(opened, "access")
     path = f"repos/{repo}/commits/{run['head_sha']}/statuses?per_page=100"
     page = 1
+    receipt = None
     while True:
         statuses = github_api(f"{path}&page={page}")
         if not isinstance(statuses, list):
             raise SystemExit("Unable to verify the activation's access receipt history")
-        if any(r["context"] == context for r in statuses):
-            return False
+        for row in statuses:
+            if row["context"] != context:
+                continue
+            if (
+                receipt is not None
+                or row.get("state") != "failure"
+                or str((row.get("creator") or {}).get("id")) != owner
+            ):
+                return False
+            receipt = row
         if len(statuses) < 100:
-            return True
+            if receipt is None:
+                return bool(timed_out)
+            return receipt.get("description") == INTERRUPTED_SIGN_IN or (
+                bool(timed_out) and reviewed_legacy_interruption(repo, receipt)
+            )
         page += 1
 
 
@@ -132,10 +156,10 @@ def reclosure_record(repo, rid, prior, owner):
         or opened["prior_run"] != prior["run"]
         or opened["prior_digest"] != digest(prior)
         or opened["target"] != prior["target"]
-        or not reclosed_after_failed_check(repo, run, opened, steps, job["id"])
+        or not reclosed_after_failed_check(repo, run, opened, steps, job["id"], owner)
     ):
         raise SystemExit(
-            "Expected verified open, a failed smoke or unanswered access check, and successful reclosure of this release"
+            "Expected verified open, a failed smoke, interrupted sign-in or unanswered access check, and successful reclosure of this release"
         )
     seal = digest(opened)
     if not any(
@@ -286,7 +310,7 @@ def main():
     if args.operation == "approval":
         release.check_owner_review(digest(plan), env, github_api)
     elif args.operation in {"home", "access"}:
-        release.wait_receipt(plan, args.operation, env, timeout=1200)
+        release.wait_receipt(plan, args.operation, env, timeout=RECEIPT_WINDOW_SECONDS)
     elif args.operation == "open":
         release.check_owner_review(digest(plan), env, github_api)
         path = base / "approved-active.json"
