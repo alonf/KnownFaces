@@ -127,9 +127,10 @@ def verify_access(cfg, snapshot, gateway):
     origin = "https://" + cfg["siteName"] + ".azurewebsites.net"
     sid = str(UUID(snapshot))
     with sync_playwright() as driver:
+        retried = False
         for owner in (True, False):
             label = "authorized owner" if owner else "unauthorized test account"
-            for attempt in range(2):
+            while True:
                 print(
                     f"Sign in as the {label}. Leave Edge open until both reads finish.",
                     flush=True,
@@ -146,8 +147,9 @@ def verify_access(cfg, snapshot, gateway):
                     )
                     break
                 except SignInWindowClosed:
-                    if attempt:
+                    if retried:
                         raise
+                    retried = True
                     print(
                         "Sign-in window closed. Opening a fresh window for the same account.",
                         flush=True,

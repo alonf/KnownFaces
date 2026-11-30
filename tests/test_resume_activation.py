@@ -663,6 +663,7 @@ def test_only_window_closure_before_probe_is_an_interrupted_signin():
         (["closed", "ok", "ok"], [True, True, False], None),
         (["ok", "closed", "ok"], [True, False, False], None),
         (["closed", "closed"], [True, True], "closed"),
+        (["closed", "ok", "closed"], [True, True, False], "closed"),
         (["ok", "denial failed"], [True, False], "denial failed"),
     ],
 )
