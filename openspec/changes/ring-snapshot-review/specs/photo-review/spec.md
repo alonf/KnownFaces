@@ -63,3 +63,29 @@ The service SHALL provide a stable Azure HTTPS deep link per saved photo and reu
 #### Scenario: View-only browser
 - **WHEN** a browser presents a valid view-only token to the label endpoint
 - **THEN** the service denies the edit and leaves the snapshot and gallery unchanged
+
+### Requirement: Effective observation decisions
+The service SHALL preserve model evidence and project reversible owner corrections onto browser, MCP, alert and history results. A dismissal SHALL hide only that observation and its linked face. Independent observations SHALL continue to support a sighting.
+
+#### Scenario: Reject or undo a candidate
+- **WHEN** the owner rejects a candidate for a person or unlinked face using its current revision
+- **THEN** the effective result uses the existing or explicitly supplied owner-confirmed name, or Unknown if neither exists, reanalysis respects the rejection, and undo restores the previous decision
+
+#### Scenario: Rejection after owner confirmation
+- **WHEN** an owner-confirmed label already exists and the underlying model candidate is rejected without an explicit replacement
+- **THEN** the label, its confirmed identity and every other observation remain intact
+
+#### Scenario: Concurrent writes
+- **WHEN** a write is replayed or competes with another edit
+- **THEN** the same request ID changes the observation once and conflicting stale edits fail
+
+### Requirement: Owner review home
+The existing app SHALL present authorized, paginated Needs review and Recent photos and clean authenticated previews with numbered selectable regions.
+
+#### Scenario: Open a photo on a phone
+- **WHEN** the owner signs in from the home or an exact photo link
+- **THEN** the original destination opens and keyboard or touch can select and correct an observation with a label grant
+
+#### Scenario: Unfinished analysis
+- **WHEN** analysis is pending or failed and every current observation has an owner-confirmed label
+- **THEN** the photo remains in Needs review until successful analysis resolves the outstanding review criteria

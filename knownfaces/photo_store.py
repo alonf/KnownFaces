@@ -39,6 +39,13 @@ CREATE TABLE IF NOT EXISTS ring_changes (
  snapshot TEXT NOT NULL REFERENCES ring_photos ON DELETE CASCADE, target TEXT NOT NULL, actor TEXT NOT NULL,
  at TEXT NOT NULL, operation TEXT NOT NULL, revision INTEGER NOT NULL,
  owner_approved INTEGER NOT NULL, subject_opted_in INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS photo_edits (
+ snapshot TEXT NOT NULL REFERENCES ring_photos ON DELETE CASCADE, target TEXT NOT NULL,
+ request_id TEXT, fingerprint TEXT NOT NULL, action TEXT NOT NULL, candidate TEXT,
+ name TEXT, person TEXT, UNIQUE(snapshot,request_id));
+CREATE INDEX IF NOT EXISTS photo_edits_target ON photo_edits(snapshot,target);
+CREATE INDEX IF NOT EXISTS photo_review_recent ON ring_photos(owner,captured DESC,id DESC);
+CREATE TABLE IF NOT EXISTS photo_migrations (name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS ring_alerts (
  owner TEXT NOT NULL, location TEXT NOT NULL, camera TEXT NOT NULL, event TEXT NOT NULL, at TEXT NOT NULL,
  delivery_key TEXT NOT NULL UNIQUE, decision TEXT, snapshot TEXT, delivered INTEGER NOT NULL DEFAULT 0,
@@ -50,6 +57,9 @@ BEGIN
  UPDATE ring_alerts SET decision=NULL,snapshot=NULL WHERE snapshot=OLD.id;
 END;
 """
+
+
+REVIEW_COLUMNS = "id,owner,location,camera,event,captured,expires,digest,width,height,status,observations,face_results"
 
 
 def owner_id(policy):
@@ -136,7 +146,106 @@ def revision_of(photo):
     return hashlib.sha256((photo["id"] + ":" + photo["digest"]).encode()).hexdigest()
 
 
-def view(photo, review):
+def view(photo, review, db):
+    people = json.loads(photo["observations"])
+    faces = json.loads(photo["face_results"])
+    # Linked face and person share a single correction target. An ambiguous face
+    # remains independently selectable and never inherits a nearby body's edits.
+    targets = people + [f for f in faces if not f["personObservationId"]]
+    edits = {}
+    for row in db.execute(
+        "SELECT * FROM photo_edits WHERE snapshot=? ORDER BY rowid", (photo["id"],)
+    ):
+        count, stack = edits.setdefault(row["target"], [0, []])
+        edits[row["target"]][0] = count + 1
+        if row["action"] == "undo":
+            stack.pop()
+        else:
+            stack.append(row)
+    dismissed = []
+    linked = {}
+    for item in targets:
+        key = item.get("personObservationId") or item["faceId"]
+        count, stack = edits.get(key, (0, []))
+        item["revision"] = item.get("revision", 0) + count
+        item["canUndo"] = bool(stack)
+        raw = item.get("modelMatch")
+        name = item.get("ownerLabel")
+        person = None
+        hidden = False
+        for decision in stack:
+            if decision["action"] == "dismiss":
+                hidden = True
+            elif decision["action"] in ("reject", "label"):
+                if (
+                    decision["candidate"]
+                    and raw
+                    and decision["candidate"] == raw["personId"]
+                ):
+                    item.update(modelMatch=None, modelResult="no_match")
+                # A rejection changes the model evidence. Only an explicit name
+                # (or a label edit, including a clear) changes the owner's assertion.
+                if decision["action"] == "label" or decision["name"] is not None:
+                    name, person = decision["name"], decision["person"]
+        item["ownerLabel"] = name
+        match = item.get("modelMatch")
+        if name:
+            person = person or (
+                match["personId"] if match and name == match["name"] else None
+            )
+            item.update(result="confirmed", identity={"name": name, "personId": person})
+        else:
+            item.update(
+                result=photo["status"]
+                if photo["status"] in ("pending", "failed")
+                else item["modelResult"],
+                identity=match,
+            )
+        if hidden:
+            dismissed.append(
+                dict(targetId=key, revision=item["revision"], box=item["box"])
+            )
+        if item.get("faceId") and item.get("personObservationId"):
+            linked[item["faceId"]] = item
+    hidden_ids = {t["targetId"] for t in dismissed}
+    people = [p for p in people if p["personObservationId"] not in hidden_ids]
+    faces = [
+        f for f in faces if (f["personObservationId"] or f["faceId"]) not in hidden_ids
+    ]
+    for f in faces:
+        if f["faceId"] in linked:
+            f.update(
+                {
+                    k: linked[f["faceId"]][k]
+                    for k in (
+                        "result",
+                        "identity",
+                        "ownerLabel",
+                        "modelMatch",
+                        "modelResult",
+                        "revision",
+                    )
+                }
+            )
+    active = people + [f for f in faces if not f["personObservationId"]]
+    status = photo["status"]
+    if status not in ("pending", "failed"):
+        status = (
+            "match"
+            if any(
+                t.get("modelMatch")
+                and t["identity"]
+                and t["identity"].get("personId") == t["modelMatch"]["personId"]
+                for t in active
+            )
+            else "confirmed"
+            if any(t["ownerLabel"] for t in active)
+            else "no_match"
+            if faces
+            else "no_usable_face"
+            if people
+            else "no_person_detected"
+        )
     return dict(
         snapshotId=photo["id"],
         imageRevision=revision_of(photo),
@@ -145,10 +254,13 @@ def view(photo, review):
         capturedAt=photo["captured"],
         width=photo["width"],
         height=photo["height"],
-        status=photo["status"],
-        people=json.loads(photo["observations"]),
-        faces=json.loads(photo["face_results"]),
-        appUrl=review.app_origin + ("/photos" if review.network == "internet" else ""),
+        status=status,
+        people=people,
+        faces=faces,
+        dismissed=dismissed,
+        needsReview=photo["status"] in ("pending", "failed")
+        or any(t["result"] not in ("confirmed", "match") for t in active),
+        appUrl=review.app_origin + "/photos",
         reviewUrl=review.app_origin
         + ("/photos/" if review.network == "internet" else "/?snapshot=")
         + photo["id"],
@@ -171,15 +283,12 @@ def validate_box(box, photo):
         raise ValueError("Box outside the displayed image")
 
 
-def marked(photo, candidates=()):
+def marked(photo, targets=(), candidates=()):
     image = raster(photo["original"])
     scale = min(1, 960 / max(image.size))
     image.thumbnail((960, 960))
     draw = ImageDraw.Draw(image)
-    boxes = [
-        (str(i), p["box"], "orange")
-        for i, p in enumerate(json.loads(photo["observations"]), 1)
-    ]
+    boxes = [(str(i), p["box"], "orange") for i, p in enumerate(targets, 1)]
     for i, box in enumerate(candidates):
         validate_box(box, photo)
         boxes.append((chr(ord("A") + i), box, "cyan"))
@@ -289,6 +398,81 @@ class PhotoStore(Store):
         self.policy = policy
         with self.connection() as db:
             db.executescript(SCHEMA)
+        with self.connection(write=True) as db:
+            if db.execute(
+                "INSERT OR IGNORE INTO photo_migrations VALUES('effective-sightings-v1')"
+            ).rowcount:
+                for row in db.execute("SELECT " + REVIEW_COLUMNS + " FROM ring_photos"):
+                    self.sync_sightings(db, view(row, policy.photo_review, db))
+
+    @staticmethod
+    def sync_sightings(db, record):
+        sid = record["snapshotId"]
+        targets = record["people"] + record["faces"]
+        ids = {
+            t["identity"]["personId"]
+            for t in targets
+            if t["identity"] and t["identity"]["personId"]
+        }
+        db.execute("DELETE FROM ring_sightings WHERE snapshot=?", (sid,))
+        db.executemany(
+            "INSERT INTO ring_sightings SELECT ?,id FROM people WHERE id=?",
+            [(sid, pid) for pid in ids],
+        )
+
+    def finish(self, db, actor, sid):
+        record = view(
+            authorize_row(db, self.policy, actor, sid), self.policy.photo_review, db
+        )
+        self.sync_sightings(db, record)
+        return record
+
+    def recent(self, actor, section, cursor=None, limit=12):
+        if (
+            actor != owner_id(self.policy)
+            or section not in ("recent", "needs-review")
+            or not 1 <= limit <= 24
+        ):
+            raise ValueError("Invalid review page")
+        with self.connection() as db:
+            db.execute("BEGIN")
+            args = [actor, timestamp()]
+            clause = ""
+            if cursor:
+                anchor = authorize_row(db, self.policy, actor, cursor)
+                clause = " AND (captured,id)<(?,?)"
+                args.extend([anchor["captured"], str(cursor)])
+            rows = db.execute(
+                "SELECT "
+                + REVIEW_COLUMNS
+                + " FROM ring_photos WHERE owner=? AND location=owner AND expires>?"
+                + clause
+                + " ORDER BY captured DESC,id DESC",
+                args,
+            )
+            items = []
+            for row in rows:
+                if UUID(row["id"]) in self.policy.photo_review.revoked_snapshots:
+                    continue
+                record = view(row, self.policy.photo_review, db)
+                if section == "needs-review" and not record["needsReview"]:
+                    continue
+                if len(items) == limit:
+                    return dict(items=items, next=items[-1]["snapshotId"])
+                items.append(
+                    {
+                        k: record[k]
+                        for k in (
+                            "snapshotId",
+                            "reviewUrl",
+                            "cameraId",
+                            "capturedAt",
+                            "status",
+                            "needsReview",
+                        )
+                    }
+                )
+            return dict(items=items, next=None)
 
     def gallery_rows(self, db):
         return db.execute(
@@ -354,10 +538,13 @@ class PhotoStore(Store):
                         key,
                     ),
                 )
-            return view(authorize_row(db, self.policy, actor, sid), review)
+            return view(authorize_row(db, self.policy, actor, sid), review, db)
 
-    def read(self, actor, sid, preview=False, candidates=(), image_revision=None):
+    def read(
+        self, actor, sid, preview=False, candidates=(), image_revision=None, clean=False
+    ):
         with self.connection() as db:
+            db.execute("BEGIN")
             row = authorize_row(db, self.policy, actor, sid)
             if candidates and (
                 len(candidates) > 8 or image_revision != revision_of(row)
@@ -365,10 +552,12 @@ class PhotoStore(Store):
                 raise ValueError(
                     "Supply the current image revision and at most eight candidate boxes"
                 )
+            result = view(row, self.policy.photo_review, db)
+            targets = result["people"] + [
+                f for f in result["faces"] if not f["personObservationId"]
+            ]
             return (
-                marked(row, candidates)
-                if preview
-                else view(row, self.policy.photo_review)
+                marked(row, () if clean else targets, candidates) if preview else result
             )
 
     def analyze(self, actor, sid):
@@ -436,6 +625,18 @@ class PhotoStore(Store):
                                 face.crop,
                             ),
                         )
+                    # An owner may have marked or dismissed an exact region before
+                    # recognition began. Retain that ID and any journal entries.
+                    for item in manual:
+                        matches = [p for p in people if p["box"] == item["box"]]
+                        if (
+                            len(matches) == 1
+                            and sum(m["box"] == item["box"] for m in manual) == 1
+                        ):
+                            detected_person = matches[0]
+                            item["faceId"] = detected_person["faceId"]
+                            item["revision"] += 1
+                            people.remove(detected_person)
                     people += manual
                 else:
                     people = json.loads(current["observations"])
@@ -450,6 +651,7 @@ class PhotoStore(Store):
                 vectors = [self.face(write, sid, fid) for fid in ids]
                 hits = self.matches(write, vectors)
                 results = []
+                previous = {f["faceId"]: f for f in json.loads(current["face_results"])}
                 for i, fid in enumerate(ids):
                     person = targets.get(fid)
                     result = dict(
@@ -464,11 +666,6 @@ class PhotoStore(Store):
                     )
                     if i in hits:
                         pid, similarity = hits[i]
-                        if initial and current["status"] in ("pending", "failed"):
-                            write.execute(
-                                "INSERT OR IGNORE INTO ring_sightings VALUES(?,?)",
-                                (sid, pid),
-                            )
                         result["modelMatch"] = dict(
                             personId=pid,
                             name=one(
@@ -476,6 +673,14 @@ class PhotoStore(Store):
                             )[0],
                             similarity=similarity,
                         )
+                    old = previous.get(fid)
+                    result["revision"] = old.get("revision", 0) if old else 0
+                    if old and (old.get("modelMatch") or {}).get("personId") != (
+                        result["modelMatch"] or {}
+                    ).get("personId"):
+                        result["revision"] += 1
+                        if person:
+                            person["revision"] += 1
                     if person:
                         person.update(
                             modelResult=result["modelResult"],
@@ -495,10 +700,7 @@ class PhotoStore(Store):
                     "UPDATE ring_photos SET status=?,observations=?,face_results=? WHERE id=?",
                     (status, json.dumps(people), json.dumps(results), sid),
                 )
-                return view(
-                    authorize_row(write, self.policy, actor, sid),
-                    self.policy.photo_review,
-                )
+                return self.finish(write, actor, sid)
 
     @staticmethod
     def face(db, sid, fid):
@@ -522,76 +724,172 @@ class PhotoStore(Store):
         approved,
         enroll=False,
         consent=False,
+        request_id=None,
     ):
-        if not approved or (enroll and not consent):
-            raise ValueError(
-                "Explicit owner approval and separate enrollment consent required"
+        if not enroll:
+            return self.edit(
+                actor,
+                sid,
+                digest,
+                target,
+                revision,
+                "label",
+                approved,
+                name=name,
+                box=box,
+                request_id=request_id,
             )
-        if (target is None) == (box is None):
-            raise ValueError("Select exactly one observation or box")
+        if not approved or not consent:
+            raise ValueError("Explicit approval and opt-in required")
         with self.connection(write=True) as db:
             row = authorize_row(db, self.policy, actor, sid)
-            if revision_of(row) != digest:
-                raise Conflict("Image revision has changed")
+            record = view(row, self.policy.photo_review, db)
+            item = next(
+                (p for p in record["people"] if p["personObservationId"] == target),
+                None,
+            )
+            if not item:
+                raise Missing("Observation unavailable")
+            if record["imageRevision"] != digest or item["revision"] != revision:
+                raise Conflict("Refresh the observation before enrolling")
+            fid = item["faceId"]
+            if not fid or not item["ownerLabel"]:
+                raise ValueError("Select a labeled observation with a usable face")
+            if db.execute("SELECT 1 FROM ring_refs WHERE face=?", (fid,)).fetchone():
+                raise Conflict("Face already enrolled")
+            pid = uid()
+            db.execute("INSERT INTO people VALUES(?,?)", (pid, item["ownerLabel"]))
+            sample = self.add_sample(db, pid, None, self.face(db, sid, fid), 2)
+            db.execute(
+                "INSERT INTO ring_refs VALUES(?,?,?,?,?)",
+                (fid, pid, sample, actor, timestamp()),
+            )
             people = json.loads(row["observations"])
+            next(p for p in people if p["personObservationId"] == target)[
+                "revision"
+            ] += 1
+            db.execute(
+                "UPDATE ring_photos SET observations=? WHERE id=?",
+                (json.dumps(people), sid),
+            )
+            db.execute(
+                "INSERT INTO ring_changes VALUES(?,?,?,?,?,?,1,1)",
+                (sid, target, actor, timestamp(), "enroll", revision + 1),
+            )
+            return self.finish(db, actor, sid)
+
+    def edit(
+        self,
+        actor,
+        sid,
+        digest,
+        target,
+        revision,
+        action,
+        approved,
+        *,
+        name=None,
+        candidate=None,
+        box=None,
+        request_id=None,
+    ):
+        if (
+            not approved
+            or revision < 0
+            or action not in ("label", "reject", "dismiss", "undo")
+        ):
+            raise ValueError("Select an action and confirm the exact observation")
+        if (target is None) == (box is None) or box is not None and action != "label":
+            raise ValueError("Select exactly one observation or a box to label")
+        if (
+            (candidate is not None) != (action == "reject")
+            or name is not None
+            and action not in ("label", "reject")
+        ):
+            raise ValueError("Unexpected candidate or name for action")
+        if name is not None:
+            name = label(name)
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                [digest, target, revision, action, name, candidate, box]
+            ).encode()
+        ).hexdigest()
+        with self.connection(write=True) as db:
+            row = authorize_row(db, self.policy, actor, sid)
+            record = view(row, self.policy.photo_review, db)
+            if record["imageRevision"] != digest:
+                raise Conflict("Image revision has changed")
+            prior = db.execute(
+                "SELECT fingerprint FROM photo_edits WHERE snapshot=? AND request_id=?",
+                (sid, request_id),
+            ).fetchone()
+            if prior:
+                if prior[0] != fingerprint:
+                    raise Conflict("Request ID already used for a different edit")
+                return record
+            items = record["people"] + [
+                f for f in record["faces"] if not f["personObservationId"]
+            ]
             if box is not None:
                 validate_box(box, row)
-                exact = [p for p in people if p["box"] == box]
-                if len(exact) > 1:
-                    raise Conflict("Select a specific observation")
-                if not exact and (name is None or len(people) >= 128):
-                    raise ValueError("Cannot create observation")
-                person = exact[0] if exact else observation(box, "manual")
-                if not exact:
-                    people.append(person)
+                matches = [p for p in items + record["dismissed"] if p["box"] == box]
+                if len(matches) > 1 or any("targetId" in p for p in matches):
+                    raise Conflict("Select the exact observation")
+                if matches:
+                    item = matches[0]
+                else:
+                    people = json.loads(row["observations"])
+                    if not name or len(people) >= 128:
+                        raise ValueError("Cannot create observation")
+                    item = observation(box, "manual")
+                    people.append(item)
+                    db.execute(
+                        "UPDATE ring_photos SET observations=? WHERE id=?",
+                        (json.dumps(people), sid),
+                    )
+                target = item.get("personObservationId") or item["faceId"]
             else:
-                person = next(
-                    (p for p in people if p["personObservationId"] == target), None
+                item = next(
+                    (
+                        p
+                        for p in items
+                        if (p.get("personObservationId") or p["faceId"]) == target
+                    ),
+                    None,
                 )
-                if person is None:
+                if not item and action == "undo":
+                    item = next(
+                        (p for p in record["dismissed"] if p["targetId"] == target),
+                        None,
+                    )
+                if not item:
                     raise Missing("Observation unavailable")
-            if person["revision"] != revision:
-                raise Conflict("Review the current marked observation before editing")
-            if enroll:
-                fid = person["faceId"]
-                if not fid or not person["ownerLabel"]:
-                    raise ValueError("Select a labeled observation with a usable face")
-                if db.execute(
-                    "SELECT 1 FROM ring_refs WHERE face=?", (fid,)
-                ).fetchone():
-                    raise Conflict("Face already enrolled")
-                pid = uid()
-                db.execute(
-                    "INSERT INTO people VALUES(?,?)", (pid, person["ownerLabel"])
-                )
-                sample = self.add_sample(db, pid, None, self.face(db, sid, fid), 2)
-                db.execute(
-                    "INSERT INTO ring_refs VALUES(?,?,?,?,?)",
-                    (fid, pid, sample, actor, timestamp()),
-                )
-            else:
-                person["ownerLabel"] = label(name) if name is not None else None
-            person["revision"] += 1
-            status = row["status"]
-            if status == "no_person_detected":
-                status = "no_usable_face"
+            if item["revision"] != revision:
+                raise Conflict("Review the current observation before editing")
+            if action == "reject" and candidate != (item.get("modelMatch") or {}).get(
+                "personId"
+            ):
+                raise Conflict("Model candidate changed")
+            if action == "undo" and not (item.get("canUndo") or "targetId" in item):
+                raise Conflict("No correction to undo")
+            person = None
+            if name:
+                allowed = [str(v) for v in self.policy.subjects.values()]
+                ids = db.execute(
+                    """SELECT id FROM people WHERE full_name=? AND
+                    (id IN (SELECT person FROM ring_refs) OR id IN (SELECT value FROM json_each(?))) LIMIT 2""",
+                    (name, json.dumps(allowed)),
+                ).fetchall()
+                if len(ids) == 1:
+                    person = ids[0][0]
+                if action == "reject" and person == candidate:
+                    raise ValueError("Replacement is the rejected identity")
             db.execute(
-                "UPDATE ring_photos SET observations=?,status=? WHERE id=?",
-                (json.dumps(people), status, sid),
+                "INSERT INTO photo_edits VALUES(?,?,?,?,?,?,?,?)",
+                (sid, target, request_id, fingerprint, action, candidate, name, person),
             )
             db.execute(
-                "INSERT INTO ring_changes VALUES(?,?,?,?,?,?,?,?)",
-                (
-                    sid,
-                    person["personObservationId"],
-                    actor,
-                    timestamp(),
-                    "enroll" if enroll else "label",
-                    person["revision"],
-                    int(approved),
-                    int(enroll and consent),
-                ),
+                "INSERT INTO ring_changes VALUES(?,?,?,?,?,?,1,0)",
+                (sid, target, actor, timestamp(), action, revision + 1),
             )
-            return view(
-                authorize_row(db, self.policy, actor, sid), self.policy.photo_review
-            )
+            return self.finish(db, actor, sid)

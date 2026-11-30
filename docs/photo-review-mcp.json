@@ -1,0 +1,401 @@
+{
+  "analyze_photo": {
+    "properties": {
+      "snapshotId": {
+        "format": "uuid",
+        "title": "Snapshotid",
+        "type": "string"
+      }
+    },
+    "required": [
+      "snapshotId"
+    ],
+    "title": "analyzeArguments",
+    "type": "object"
+  },
+  "correct_photo_observation": {
+    "properties": {
+      "action": {
+        "enum": [
+          "reject",
+          "dismiss",
+          "undo"
+        ],
+        "title": "Action",
+        "type": "string"
+      },
+      "candidateId": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Candidateid"
+      },
+      "imageRevision": {
+        "title": "Imagerevision",
+        "type": "string"
+      },
+      "ownerApproved": {
+        "title": "Ownerapproved",
+        "type": "boolean"
+      },
+      "replacementName": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Replacementname"
+      },
+      "requestId": {
+        "format": "uuid",
+        "title": "Requestid",
+        "type": "string"
+      },
+      "revision": {
+        "title": "Revision",
+        "type": "integer"
+      },
+      "snapshotId": {
+        "format": "uuid",
+        "title": "Snapshotid",
+        "type": "string"
+      },
+      "targetId": {
+        "format": "uuid",
+        "title": "Targetid",
+        "type": "string"
+      }
+    },
+    "required": [
+      "snapshotId",
+      "imageRevision",
+      "targetId",
+      "revision",
+      "action",
+      "ownerApproved",
+      "requestId"
+    ],
+    "title": "correctArguments",
+    "type": "object"
+  },
+  "enroll_face": {
+    "properties": {
+      "imageRevision": {
+        "title": "Imagerevision",
+        "type": "string"
+      },
+      "ownerApproved": {
+        "title": "Ownerapproved",
+        "type": "boolean"
+      },
+      "personObservationId": {
+        "format": "uuid",
+        "title": "Personobservationid",
+        "type": "string"
+      },
+      "revision": {
+        "title": "Revision",
+        "type": "integer"
+      },
+      "snapshotId": {
+        "format": "uuid",
+        "title": "Snapshotid",
+        "type": "string"
+      },
+      "subjectOptedIn": {
+        "title": "Subjectoptedin",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "snapshotId",
+      "imageRevision",
+      "personObservationId",
+      "revision",
+      "ownerApproved",
+      "subjectOptedIn"
+    ],
+    "title": "enrollArguments",
+    "type": "object"
+  },
+  "knownfaces_app": {
+    "properties": {},
+    "title": "app_linkArguments",
+    "type": "object"
+  },
+  "label_person": {
+    "properties": {
+      "box": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Box"
+      },
+      "faceId": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Faceid"
+      },
+      "imageRevision": {
+        "title": "Imagerevision",
+        "type": "string"
+      },
+      "ownerApproved": {
+        "title": "Ownerapproved",
+        "type": "boolean"
+      },
+      "ownerLabel": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Ownerlabel"
+      },
+      "personObservationId": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Personobservationid"
+      },
+      "requestId": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Requestid"
+      },
+      "revision": {
+        "title": "Revision",
+        "type": "integer"
+      },
+      "snapshotId": {
+        "format": "uuid",
+        "title": "Snapshotid",
+        "type": "string"
+      }
+    },
+    "required": [
+      "snapshotId",
+      "imageRevision",
+      "revision",
+      "ownerApproved",
+      "ownerLabel"
+    ],
+    "title": "changeArguments",
+    "type": "object"
+  },
+  "photo_alert_delivery": {
+    "properties": {
+      "cameraId": {
+        "default": "",
+        "title": "Cameraid",
+        "type": "string"
+      },
+      "delivered": {
+        "title": "Delivered",
+        "type": "boolean"
+      },
+      "eventId": {
+        "title": "Eventid",
+        "type": "string"
+      }
+    },
+    "required": [
+      "eventId",
+      "delivered"
+    ],
+    "title": "deliveryArguments",
+    "type": "object"
+  },
+  "prepare_photo_alert": {
+    "properties": {
+      "eventReceivedAt": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Eventreceivedat"
+      },
+      "personVisible": {
+        "title": "Personvisible",
+        "type": "boolean"
+      },
+      "photoAvailableAt": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Photoavailableat"
+      },
+      "snapshotId": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Snapshotid"
+      },
+      "urgent": {
+        "default": false,
+        "title": "Urgent",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "personVisible"
+    ],
+    "title": "alertArguments",
+    "type": "object"
+  },
+  "preview_photo": {
+    "properties": {
+      "candidateBoxes": {
+        "anyOf": [
+          {
+            "items": {
+              "items": {
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Candidateboxes"
+      },
+      "imageRevision": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Imagerevision"
+      },
+      "snapshotId": {
+        "format": "uuid",
+        "title": "Snapshotid",
+        "type": "string"
+      }
+    },
+    "required": [
+      "snapshotId"
+    ],
+    "title": "previewArguments",
+    "type": "object"
+  },
+  "review_photo": {
+    "properties": {
+      "snapshotId": {
+        "format": "uuid",
+        "title": "Snapshotid",
+        "type": "string"
+      }
+    },
+    "required": [
+      "snapshotId"
+    ],
+    "title": "reviewArguments",
+    "type": "object"
+  },
+  "submit_photo": {
+    "properties": {
+      "cameraId": {
+        "default": "",
+        "title": "Cameraid",
+        "type": "string"
+      },
+      "capturedAt": {
+        "title": "Capturedat",
+        "type": "string"
+      },
+      "eventId": {
+        "title": "Eventid",
+        "type": "string"
+      },
+      "imageBase64": {
+        "title": "Imagebase64",
+        "type": "string"
+      },
+      "recognize": {
+        "default": true,
+        "title": "Recognize",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "imageBase64",
+      "eventId",
+      "capturedAt"
+    ],
+    "title": "submitArguments",
+    "type": "object"
+  }
+}

@@ -19,8 +19,8 @@ function headersFor(message, allowed) {
 }
 
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
-const browserPath = new RegExp('^(?:/photos(?:/(?:auth|config|'+uuid+'))?|/static/(?:app\\.js|review-auth\\.js|msal-browser\\.min\\.js|style\\.css)|/v1/photo-review/'+uuid+'(?:/preview)?)$');
-const labelPath = new RegExp('^/v1/photo-review/'+uuid+'/label$');
+const browserPath = new RegExp('^(?:/photos(?:/(?:auth|config|'+uuid+'))?|/static/(?:app\\.js|review-auth\\.js|msal-browser\\.min\\.js|style\\.css)|/v1/photo-review/(?:'+uuid+'(?:/preview)?|pages/(?:recent|needs-review)(?:/'+uuid+')?))$');
+const labelPath = new RegExp('^/v1/photo-review/'+uuid+'/(?:label|correct)$');
 function gateway(host, active, connect = http.request, reviewEnabled = false) {
   return http.createServer((req, res) => {
     res.setHeader('cache-control', 'no-store');

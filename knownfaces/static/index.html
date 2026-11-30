@@ -27,30 +27,76 @@
         </form>
       </section>
       <section id="directory" hidden>
+        <section id="review-home" hidden>
+          <h1>Photo review</h1>
+          <nav aria-label="Photo collections" id="review-tabs">
+            <button data-section="needs-review" aria-pressed="true">
+              Needs review
+            </button>
+            <button data-section="recent" aria-pressed="false">Recent</button>
+          </nav>
+          <div id="review-grid"></div>
+          <p id="review-empty" role="status"></p>
+          <button id="review-more" hidden>Load more photos</button>
+        </section>
         <section id="photo-review" hidden aria-label="Snapshot review">
-          <h1>Snapshot review</h1>
+          <a class="review-back" href="/photos">← All photos</a>
+          <h1 id="photo-title">Snapshot review</h1>
           <p id="photo-event"></p>
-          <div class="photo-frame">
-            <img id="photo-preview" alt="Saved event with numbered person observations" />
-            <svg id="photo-overlay" aria-hidden="true"><rect id="photo-selection" width="0" height="0" /></svg>
+          <div class="review-layout">
+            <div class="photo-mat">
+              <div class="photo-frame">
+                <img id="photo-preview" alt="Saved event photo" />
+                <svg id="photo-overlay" aria-hidden="true">
+                  <rect id="photo-selection" width="0" height="0" />
+                </svg>
+              </div>
+            </div>
+            <aside class="observation-panel">
+              <h2 id="observations-title">Observations</h2>
+              <ol id="photo-people"></ol>
+              <button id="photo-label-signin" type="button" hidden>
+                Sign in to enable labeling
+              </button>
+              <form id="photo-label" hidden>
+                <button id="photo-draw" type="button" aria-pressed="false">
+                  Draw a person box
+                </button>
+                <details id="photo-coordinates">
+                  <summary>Enter box coordinates</summary>
+                  <p id="photo-dimensions"></p>
+                  <label>Left <input type="number" name="left" /></label>
+                  <label>Top <input type="number" name="top" /></label>
+                  <label>Width <input type="number" name="width" /></label>
+                  <label>Height <input type="number" name="height" /></label>
+                  <button type="button" id="photo-use-box">
+                    Select this box
+                  </button>
+                </details>
+                <p id="photo-hint" role="status"></p>
+                <label
+                  >Person label
+                  <input
+                    name="ownerLabel"
+                    dir="auto"
+                    maxlength="200"
+                    required
+                    disabled
+                /></label>
+                <button type="submit" disabled>Save label</button>
+                <div id="photo-actions" hidden>
+                  <button type="button" id="wrong-match">Wrong match</button>
+                  <button type="button" id="dismiss-target">
+                    Not a person
+                  </button>
+                  <button type="button" id="undo-target">
+                    Undo correction
+                  </button>
+                </div>
+              </form>
+              <div id="dismissed-targets"></div>
+            </aside>
           </div>
-          <ol id="photo-people"></ol>
-          <button id="photo-label-signin" type="button" hidden>Sign in to enable labeling</button>
-          <form id="photo-label" hidden>
-            <button id="photo-draw" type="button" aria-pressed="false">Draw a person box</button>
-            <details id="photo-coordinates">
-              <summary>Enter box coordinates</summary>
-              <p id="photo-dimensions"></p>
-              <label>Left <input type="number" name="left" /></label>
-              <label>Top <input type="number" name="top" /></label>
-              <label>Width <input type="number" name="width" /></label>
-              <label>Height <input type="number" name="height" /></label>
-              <button type="button" id="photo-use-box">Select this box</button>
-            </details>
-            <p id="photo-hint" role="status"></p>
-            <label>Person label <input name="ownerLabel" dir="auto" maxlength="200" required disabled /></label>
-            <button type="submit" disabled>Save label</button>
-          </form>
         </section>
         <div class="bar">
           <h1>Face directory</h1>

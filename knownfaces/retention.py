@@ -95,6 +95,9 @@ def maintain(path, *, forget=None, apply=False, now=None, ring_snapshot=None):
                             WHERE json_extract(f.value,'$.modelMatch.personId')=?
                             UNION SELECT snapshot FROM ring_sightings WHERE person=?)"""
                     bind = (str(forget),) * 4
+                    if "photo_edits" in tables:
+                        where += " OR id IN (SELECT snapshot FROM photo_edits WHERE person=? OR candidate=?)"
+                        bind += (str(forget), str(forget))
                 else:
                     where = "expires<=?"
                     bind = (cutoff(0),)

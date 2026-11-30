@@ -10,3 +10,5 @@ Add source-neutral authenticated image upload, read-only review links, person ob
 
 ## Impact
 Home SQLite, remote MCP tools, local signed-in review UI, optional Entra delegated scopes and the calling agent.
+
+Extend photo review with reversible observation corrections, corrected sightings and a paginated owner review home.

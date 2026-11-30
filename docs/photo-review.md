@@ -4,9 +4,9 @@ The AI agent obtains the original using its source connector and uploads it thro
 
 ## Setup
 
-The production review address is the same Azure HTTPS origin as the MCP endpoint. A link has the form `https://<site>/photos/<snapshot UUID>`. The same KnownFaces screen displays the numbered preview and labels after the authorized operator signs in with Entra. A stable link can outlive its data. Expiry, deletion, or local revocation removes access to metadata and image bytes. [Production setup, review gates and rollback](production-photo-release.md)
+The production review address is the same Azure HTTPS origin as the MCP endpoint. A link has the form `https://<site>/photos/<snapshot UUID>`. The same KnownFaces screen displays the clean preview with selectable numbered regions and owner labels after the authorized operator signs in with Entra. A stable link can outlive its data. Expiry, deletion, or local revocation removes access to metadata and image bytes. [Production setup, review gates and rollback](production-photo-release.md)
 
-The separate browser SPA requests only `knownfaces.photo.view`. The agent uses its own OAuth client and independently gated read, intake, recognition, label and enrollment tools. Initial production configuration grants labeling explicitly and leaves enrollment disabled. Use an intake token without the label scope for the denied-edit test. The existing local management interface and historical visit roles continue on the home host.
+The browser uses `knownfaces.photo.view` for reads and requests `knownfaces.label` separately for owner edits. The agent uses its own OAuth client and independently gated read, intake, recognition, label and enrollment tools. Initial production configuration grants labeling explicitly and leaves enrollment disabled. Use an intake token without the label scope for the denied-edit test. The existing local management interface and historical visit roles continue on the home host.
 
 For a standalone installation using `compose.yaml`, set `KF_REMOTE_POLICY_FILE` to the absolute path of the private policy and use the same Compose project name as the existing gallery. The remote override mounts that file read-only into the local app and the MCP service. After replacing the file atomically, recreate both containers to pick up the new file binding. This command preserves the named gallery volume. The managed home VM uses the installer and rollback procedure in the production runbook.
 
@@ -28,7 +28,7 @@ Photos and derived observations expire on the home host. The local maintenance l
 
 On the saved photo screen, select an existing person or choose **Draw a person box** and drag around the person. Keyboard users can choose **Enter box coordinates** and specify the region in original image pixels. Enter the label and choose **Save label**. This also works when recognition was off. The owner label appears on that observation in the app and in the MCP `review_photo` response. Selecting that observation again lets the owner correct the label.
 
-The browser needs both delegated scopes `knownfaces.photo.view` and `knownfaces.label` for this edit. Grant labeling only to the configured owner's browser client using the production Entra preview with `--browser-label`, then apply its reviewed digest from the trusted workstation. Verify that only the single-user KnownFaces consent gains `knownfaces.label`. A view-only token can retrieve the photo and receives HTTP 403 on label submission. Labeling creates no reference, recognition result or sighting.
+The browser needs both delegated scopes `knownfaces.photo.view` and `knownfaces.label` for this edit. Grant labeling only to the configured owner's browser client using the production Entra preview with `--browser-label`, then apply its reviewed digest from the trusted workstation. Verify that only the single-user KnownFaces consent gains `knownfaces.label`. A view-only token can retrieve the photo and receives HTTP 403 on label submission. Labeling preserves biometric references. Correcting an observation to an existing authorized identity can change the supported sighting for that photo.
 
 1. In the private connector, submit the synthetic 32 by 32 blue PNG below with a fresh event ID and the current UTC time. Keep the exact arguments for the retry. Save the snapshot ID and image revision. Open the returned review URL on the indicated network, sign in, and verify the blue image at that snapshot. The image has no people.
 2. With only read, intake and recognition, attempt `label_person` with that snapshot ID and image revision, box `[1,1,8,8]`, revision zero, ownerApproved true and label `Synthetic test`. Verify a scope denial and zero manual observations. Repeat the original upload and compare IDs and counts.
@@ -41,3 +41,20 @@ Synthetic PNG (base64):
 ```text
 iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAMklEQVR4nO3NMQEAIBCAQLR/5zcCLr9xAeDAsOmu1mnwoYFqoBqoBqqBaqAaqAaqAeYBocYBP5Hq2DUAAAAASUVORK5CYII=
 ```
+
+## Reviewing and correcting observations
+
+Pending and failed photos stay in Needs review even when every current region has a confirmed name. Once analysis succeeds, unresolved observations determine queue membership. The screen offers **Wrong match** only for a displayed model suggestion. Rejecting a candidate through MCP preserves any confirmed owner name unless the owner supplies a replacement.
+
+Before the home service updates, the workstation backup step restores the release's standalone gallery backup into a private temporary directory on the guest. It compares the restored bytes, checks SQLite integrity and foreign keys, and exercises a rolled-back sighting-index write on the scratch database. A failed restore stops the release before the backup receipt. To repeat the rehearsal, run `python3 scripts/verify_gallery_restore.py /path/to/closed/gallery.db` on the backup host with access to the private backup directory.
+
+Open the app URL from `knownfaces_app` for the owner's Needs review and Recent collections. Follow the individual `reviewUrl` to return to the saved photo after sign-in. Each numbered region has an equivalent keyboard-selectable row. A face without a linked body has its own row.
+
+- **Name or correct** saves an owner-provided label using `label_person`. A unique exact name in the authorized gallery may attribute the sighting to that identity. A new or ambiguous name stays an observation label.
+- **Wrong match** uses `correct_photo_observation` with `reject` and the displayed candidate ID. Leave the replacement name empty for Unknown, or enter the owner's correction. **Not a person** uses `dismiss` for just the selected region and its linked face.
+- **Undo correction** reverses the latest active edit on that target. Open **Dismissed observations** to restore a hidden region. MCP callers use the dismissed target ID and its current revision.
+- Refresh the exact snapshot after a conflict. Supply the same request ID on network retries. Read the effective `result` and `identity` for each person and each unlinked face. The raw model evidence and edit journal stay on the home host. The service reconciles the distinct supported identities for that snapshot in the same transaction as the edit.
+
+The release adds two home SQLite tables and indexes for correction lookup and review pagination. On first access it reconciles prior photo sightings from saved observations. Back up the gallery before an approved future rollout. Older service versions do not apply the decision journal. If rollback is necessary after live corrections, keep remote review closed until the journal-aware service and its sighting index are verified. Browser viewing still requires the dedicated view scope, and correcting also requires the owner's label scope. The gateway permits only the exact owner page-list reads and per-snapshot correction POST in addition to the existing review routes.
+
+The PR workflow publishes the desktop, mobile and home screenshots and the actual MCP input schemas in the `synthetic-photo-review` artifact. The rendered test substitutes the external Entra client and uses signed fixture tokens against the real application routes.
