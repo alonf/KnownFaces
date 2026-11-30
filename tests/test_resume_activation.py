@@ -104,3 +104,56 @@ def test_resume_workflow_only_opens_reviewed_release_and_closes_on_failed_checks
         and "always()" in steps[-1]["if"]
     )
     assert "KF_APPLY_CLIENT_ID" not in str(preview)
+
+
+def test_resumed_baseline_uses_the_installed_commit(monkeypatch):
+    from scripts import production_release as release
+    import json
+
+    runs = [
+        dict(
+            id=1,
+            run_attempt=1,
+            path=".github/workflows/production.yml",
+            head_sha="old",
+            updated_at="2026-01-01",
+        ),
+        dict(
+            id=3,
+            run_attempt=1,
+            path=".github/workflows/resume-activation.yml",
+            head_sha="tools",
+            updated_at="2026-01-03",
+        ),
+    ]
+
+    def api(path):
+        if path.endswith("/runs/2"):
+            return dict(
+                path=runs[0]["path"],
+                head_branch="main",
+                event="workflow_dispatch",
+                conclusion="failure",
+                run_attempt=1,
+                head_sha="installed",
+            )
+        return {"workflow_runs": [runs[int("resume-activation.yml" in path)]]}
+
+    record = dict(
+        target="site",
+        commit="installed",
+        workflow_sha="tools",
+        prior_run="2",
+        settings_sha="settings",
+    )
+    monkeypatch.setattr(release, "github_api", api)
+    monkeypatch.setattr(release.subprocess, "run", lambda *a, **kw: None)
+    monkeypatch.setattr(release, "read", lambda p: record)
+    env = dict(
+        GITHUB_REPOSITORY="owner/repo",
+        KF_PUBLISH_TARGETS=json.dumps({"production": "site"}),
+    )
+    assert release.baseline_settings(env) == "settings"
+    record["commit"] = "tools"
+    with pytest.raises(SystemExit, match="commit mismatch"):
+        release.baseline_settings(env)

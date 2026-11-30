@@ -195,6 +195,8 @@ def main():
                 dict(
                     target=plan["target"],
                     commit=active["commit"],
+                    prior_run=plan["prior_run"],
+                    workflow_sha=plan["workflow_sha"],
                     settings_sha=active["active_settings_sha"],
                 )
             )
