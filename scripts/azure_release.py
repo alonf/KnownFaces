@@ -177,7 +177,8 @@ def production_activation(
             if reopening and (
                 len(rules) > 1
                 or any(
-                    set(rule) - {"ipAddress", "action", "priority", "name", "description"}
+                    set(rule)
+                    - {"ipAddress", "action", "priority", "name", "description"}
                     or rule.get("name", "Allow all") != "Allow all"
                     or rule.get("description", "Allow all access") != "Allow all access"
                     for rule in rules
