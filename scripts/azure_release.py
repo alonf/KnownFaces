@@ -460,6 +460,7 @@ def inspect_plan(raw, inputs):
         if effect in {"Create", "Modify"} and not isinstance(change.get("after"), dict):
             raise ValueError("Missing full predicted resource")
         require_closed_site(kind, change, inputs)
+        unchanged_recovery_web = False
         if inputs.get("reopen_settings_sha"):
             allowed_paths = (
                 {
@@ -479,9 +480,20 @@ def inspect_plan(raw, inputs):
                 change.get("delta") or change.get("before") != change.get("after")
             ):
                 raise ValueError("Inconsistent unchanged resource in recovery what-if")
-        if (
-            inputs["state"] in {"synthetic", "production", "rollback"}
-            and effect == "Modify"
+            unchanged_recovery_web = (
+                effect == "NoChange" and rid == site_id + "/config/web"
+            )
+            if unchanged_recovery_web:
+                props = (change.get("after") or {}).get("properties") or {}
+                if not all(
+                    isinstance(props.get(k), list)
+                    for k in ("appSettings", "ipSecurityRestrictions")
+                ):
+                    raise ValueError(
+                        "Incomplete unchanged web configuration in recovery what-if"
+                    )
+        if inputs["state"] in {"synthetic", "production", "rollback"} and (
+            effect == "Modify" or unchanged_recovery_web
         ):
             if inputs["state"] == "synthetic":
                 activation_only(change)
@@ -541,6 +553,7 @@ def inspect_plan(raw, inputs):
             inputs["state"] != "production"
             or inputs.get("production_site_id") != site_id
             or inputs["settings_sha"] != inputs["reopen_settings_sha"]
+            or active_settings.get("active_settings_sha") != inputs["settings_sha"]
             or changed_types
             not in (
                 {"microsoft.web/sites"},
@@ -552,9 +565,7 @@ def inspect_plan(raw, inputs):
             raise ValueError(
                 "Recovery requires the pinned site, web config and reviewed active settings"
             )
-        active_settings.update(
-            active_settings_sha=inputs["settings_sha"], public_access_only=True
-        )
+        active_settings["public_access_only"] = True
     elif inputs["state"] in {
         "synthetic",
         "production",
