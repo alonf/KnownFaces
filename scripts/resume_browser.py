@@ -88,7 +88,6 @@ def probe_account(browser, origin, sid, gateway, expected_owner, owner):
                 ),
             )
         page = ctx.new_page()
-        page.goto(origin + "/photos/" + sid, wait_until="domcontentloaded")
         # Only proceed once the real app's authenticated metadata GET has returned.
         # A redirect, sign-in failure or blank page cannot pass the check.
         ready = """({origin,path}) => location.origin===origin &&
@@ -98,13 +97,14 @@ def probe_account(browser, origin, sid, gateway, expected_owner, owner):
             ready = """({origin}) => location.origin===origin && location.pathname==='/photos/auth'
                         && document.documentElement.dataset.testSignedIn==='true'"""
         try:
+            page.goto(origin + "/photos/" + sid, wait_until="domcontentloaded")
             page.wait_for_function(
                 ready,
                 arg={"origin": origin, "path": "/photos/" + sid},
                 timeout=240000,
             )
         except Exception as exc:
-            if str(exc).endswith(
+            if str(exc).partition("\n")[0].endswith(
                 "Target page, context or browser has been closed"
             ) and (page.is_closed() or not browser.is_connected()):
                 raise SignInWindowClosed from exc

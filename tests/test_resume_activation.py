@@ -637,6 +637,14 @@ def test_only_window_closure_before_probe_is_an_interrupted_signin():
     page.wait_for_function.side_effect = closed
     page.is_closed.return_value = True
     args = (browser, "https://site", "synthetic", "gateway", "owner", True)
+    page.goto.side_effect = RuntimeError(
+        "Page.goto: Target page, context or browser has been closed\nCall log:\n  - navigating"
+    )
+    with pytest.raises(SignInWindowClosed):
+        probe_account(*args)
+    page.wait_for_function.assert_not_called()
+    page.evaluate.assert_not_called()
+    page.goto.side_effect = None
     with pytest.raises(SignInWindowClosed):
         probe_account(*args)
     page.evaluate.assert_not_called()
