@@ -282,6 +282,7 @@ def test_partial_browser_creation_resumes_without_duplicate_app_or_grant(graph_c
         "tenant",
         "wrong-owner",
         "extra",
+        "offline",
         "partial",
         "duplicate",
         "wrong-resource",
@@ -306,6 +307,7 @@ def test_installed_browser_signin_preflight(graph_cli, capsys, case):
         "tenant": {"consentType": "AllPrincipals", "principalId": None},
         "wrong-owner": {"principalId": uid(99)},
         "extra": {"scope": "openid profile User.Read"},
+        "offline": {"scope": "openid profile offline_access"},
         "partial": {"scope": "openid"},
         "wrong-resource": {"resourceId": uid(96)},
     }
