@@ -312,15 +312,19 @@ def verify_edge(site, gateway_sha, *, attempts=10, readiness_seconds=0):
         ("POST", "/v1/snapshots", 404),
         ("GET", "/media/image", 404),
     ]:
-        discovery = path == discovery_path and readiness_seconds > 0
+        discovery = path == discovery_path
+        startup_probe = readiness_seconds > 0 and (
+            discovery or (method, path) == ("POST", "/mcp")
+        )
         attempt = 0
+        unavailable_attempts = 0
         while True:
             remaining = readiness_seconds - (time.monotonic() - started)
-            if discovery and remaining <= 0:
-                raise SystemExit("Discovery readiness deadline expired")
+            if startup_probe and remaining <= 0:
+                raise SystemExit(f"Readiness deadline expired for {method} {path}")
             attempt += 1
             conn = http.client.HTTPSConnection(
-                host, timeout=min(10, remaining) if discovery else 10
+                host, timeout=min(10, remaining) if startup_probe else 10
             )
             try:
                 conn.request(method, path)
@@ -357,25 +361,35 @@ def verify_edge(site, gateway_sha, *, attempts=10, readiness_seconds=0):
                         response.getheader("WWW-Authenticate") or ""
                     ):
                         raise SystemExit("Missing MCP bearer challenge")
-                    if discovery and time.monotonic() - started >= readiness_seconds:
-                        raise SystemExit("Discovery readiness deadline expired")
+                    if (
+                        startup_probe
+                        and time.monotonic() - started >= readiness_seconds
+                    ):
+                        raise SystemExit(
+                            f"Readiness deadline expired for {method} {path}"
+                        )
                     break
                 waiting_for_gateway = (
-                    discovery
+                    startup_probe
                     and fingerprint is None
-                    and (response.status == 404 or azure_denial)
+                    and (azure_denial or (discovery and response.status == 404))
                 )
-                if not waiting_for_gateway and response.status not in (502, 503, 504):
-                    raise SystemExit(
-                        f"Unexpected status {response.status} for {method} {path}"
-                    )
+                if not waiting_for_gateway:
+                    if response.status not in (502, 503, 504):
+                        raise SystemExit(
+                            f"Unexpected status {response.status} for {method} {path}"
+                        )
+                    unavailable_attempts += 1
+                    if (
+                        not (startup_probe and discovery)
+                        and unavailable_attempts >= attempts
+                    ):
+                        raise SystemExit("Gateway did not become ready")
             finally:
                 conn.close()
-            if not discovery and attempt >= attempts:
-                raise SystemExit("Gateway did not become ready")
             time.sleep(
                 min(4, max(0, readiness_seconds - (time.monotonic() - started)))
-                if discovery
+                if startup_probe
                 else 4
             )
 

@@ -270,7 +270,7 @@ def test_discovery_warmup_is_bounded_and_fingerprint_checked(monkeypatch, capsys
                 status, mark = (200 if path == "/photos/auth" else 401), sha
                 if case == "later404":
                     status, mark = 404, None
-                if case == "azure403-later":
+                if case == "azure403-later" and path == "/photos/auth":
                     status, mark = 403, None
             return SimpleNamespace(
                 status=status,
@@ -309,11 +309,13 @@ def test_discovery_warmup_is_bounded_and_fingerprint_checked(monkeypatch, capsys
     else:
         with pytest.raises(SystemExit):
             probe()
-        assert len(calls) == (
-            2
-            if case in ("later404", "deadline", "azure403-deadline", "azure403-later")
-            else 1
-        )
+        expected_calls = {
+            "azure403-later": 3,
+            "later404": 2,
+            "deadline": 2,
+            "azure403-deadline": 2,
+        }
+        assert len(calls) == expected_calls.get(case, 1)
         assert clock[0] == (5 if case in ("deadline", "azure403-deadline") else 0)
     log = capsys.readouterr().out
     assert (
@@ -322,6 +324,100 @@ def test_discovery_warmup_is_bounded_and_fingerprint_checked(monkeypatch, capsys
         and sha not in log
         and "192.0.2.1" not in log
     )
+
+
+@pytest.mark.parametrize(
+    "case,expected_error,expected_times",
+    [
+        ("propagates", None, [2, 6]),
+        ("persistent", "deadline", [2, 6]),
+        ("late-401", "deadline", [2, 6]),
+        ("unmarked-403", "Unexpected status 403", [2]),
+        ("app-403", "Unexpected status 403", [2]),
+        ("wrong-build", "Running gateway", [2]),
+        ("routine", "Unexpected status 403", [2]),
+        ("no-challenge", "Missing MCP bearer challenge", [2, 6]),
+        ("no-fingerprint", "Running gateway", [2, 6]),
+    ],
+)
+def test_mcp_activation_after_discovery(
+    monkeypatch, case, expected_error, expected_times
+):
+    from unittest.mock import Mock
+    from scripts import production_release as release
+
+    sha = "a" * 64
+    now = [0]
+    times = []
+    timeouts = []
+    paths = []
+
+    def advance(seconds):
+        now[0] += seconds
+
+    def connect(host, timeout):
+        def request(method, path):
+            paths.append((method, path))
+
+        def respond():
+            method, path = paths[-1]
+            headers = {"X-KnownFaces-Gateway-SHA256": sha}
+            if path.startswith("/.well-known"):
+                advance(2)
+                status = 200
+            elif path == "/mcp":
+                assert method == "POST"
+                times.append(now[0])
+                timeouts.append(timeout)
+                if len(times) == 1 or case == "persistent":
+                    status = 403
+                    headers = (
+                        {}
+                        if case == "unmarked-403"
+                        else {"x-ms-forbidden-ip": "192.0.2.1"}
+                    )
+                    if case in ("app-403", "wrong-build"):
+                        headers["X-KnownFaces-Gateway-SHA256"] = (
+                            sha if case == "app-403" else "b" * 64
+                        )
+                else:
+                    status = 401
+                    if case != "no-challenge":
+                        headers["WWW-Authenticate"] = "Bearer"
+                    if case == "no-fingerprint":
+                        del headers["X-KnownFaces-Gateway-SHA256"]
+                    if case == "late-401":
+                        advance(1)
+            elif path == "/photos/auth":
+                status = 200
+            elif path.startswith("/v1/photo-review/"):
+                status = 401
+            else:
+                status = 404
+            return Mock(
+                status=status,
+                getheader=headers.get,
+                read=lambda _: b'{"resource":"https://site.azurewebsites.net/mcp"}',
+            )
+
+        return Mock(request=request, getresponse=respond)
+
+    monkeypatch.setattr(release.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(release.time, "sleep", advance)
+    monkeypatch.setattr(release.http.client, "HTTPSConnection", connect)
+    options = dict(attempts=1, readiness_seconds=0 if case == "routine" else 7)
+    if expected_error:
+        with pytest.raises(SystemExit, match=expected_error):
+            release.verify_edge("site", sha, **options)
+        assert paths[-1] == ("POST", "/mcp")
+    else:
+        release.verify_edge("site", sha, **options)
+        assert paths[-1] == ("GET", "/media/image")
+    assert times == expected_times
+    if case != "routine":
+        assert timeouts == [7 - start for start in times]
+    if expected_error == "deadline":
+        assert now[0] == 7
 
 
 def test_reopen_patches_only_public_access_and_refuses_changed_ingress(monkeypatch):
