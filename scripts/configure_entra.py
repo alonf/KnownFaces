@@ -59,9 +59,14 @@ def resource_access(api_id, names):
     )
 
 
-def rows(graph, path, condition=None):
+def rows(graph, path, condition=None, *, select=None):
+    query = {}
     if condition:
-        path += "?" + urlencode({"$filter": condition})
+        query["$filter"] = condition
+    if select:
+        query["$select"] = select
+    if query:
+        path += "?" + urlencode(query)
     result = graph("GET", path)
     if result.get("@odata.nextLink"):
         raise SystemExit("Unexpected paginated identity or permission set")
@@ -77,9 +82,18 @@ def one(values):
 def browser_api_grants(graph, consents, browser_sp, owner, require_signin):
     """Validate Graph sign-in consent separately from KnownFaces API consent."""
     graph_sp = one(
-        rows(graph, "servicePrincipals", f"appId eq '{MICROSOFT_GRAPH_APP_ID}'")
+        rows(
+            graph,
+            "servicePrincipals",
+            f"appId eq '{MICROSOFT_GRAPH_APP_ID}'",
+            select="id,appId,accountEnabled",
+        )
     )
-    if not graph_sp or graph_sp.get("accountEnabled") is not True:
+    if (
+        not graph_sp
+        or graph_sp["appId"] != MICROSOFT_GRAPH_APP_ID
+        or graph_sp.get("accountEnabled") is not True
+    ):
         raise SystemExit("Microsoft Graph principal unavailable")
     signin = one([g for g in consents if g["resourceId"] == graph_sp["id"]])
     if signin is None:
