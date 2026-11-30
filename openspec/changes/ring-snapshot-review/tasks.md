@@ -11,4 +11,4 @@
 ## 2. Observation review
 - [x] 2.1 Implement effective observations, undo, retries and sighting reconciliation for MCP and browser.
 - [x] 2.2 Redesign the existing photo screen and implement a protected paginated review home.
-- [ ] 2.3 Verify synthetic workflows and publish review evidence, MCP schemas and acceptance steps in the PR.
+- [x] 2.3 Verify synthetic workflows and publish review evidence, MCP schemas and acceptance steps in the PR.

@@ -623,6 +623,18 @@ class PhotoStore(Store):
                                 face.crop,
                             ),
                         )
+                    # An owner may have marked or dismissed an exact region before
+                    # recognition began. Retain that ID and any journal entries.
+                    for item in manual:
+                        matches = [p for p in people if p["box"] == item["box"]]
+                        if (
+                            len(matches) == 1
+                            and sum(m["box"] == item["box"] for m in manual) == 1
+                        ):
+                            detected_person = matches[0]
+                            item["faceId"] = detected_person["faceId"]
+                            item["revision"] += 1
+                            people.remove(detected_person)
                     people += manual
                 else:
                     people = json.loads(current["observations"])

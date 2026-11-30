@@ -997,3 +997,51 @@ def test_review_home_excludes_revoked_expired_and_foreign(flow):
     for section in ("recent", "needs-review"):
         page = photos.recent(photo_store.owner_id(policy), section)
         assert [item["snapshotId"] for item in page["items"]] == [ids[0]]
+
+
+def test_first_analysis_respects_an_existing_manual_dismissal(flow):
+    from uuid import uuid4
+
+    invoke, _, _, _ = flow
+    saved = invoke("submit_photo", upload("face") | {"recognize": False})
+    common = dict(
+        snapshotId=saved["snapshotId"],
+        imageRevision=saved["imageRevision"],
+        ownerApproved=True,
+    )
+    item = invoke(
+        "label_person",
+        dict(common, box=[20, 25, 24, 32], revision=0, ownerLabel="Fixture"),
+    )["people"][0]
+    target = item["personObservationId"]
+    invoke(
+        "correct_photo_observation",
+        dict(
+            common,
+            targetId=target,
+            revision=item["revision"],
+            action="dismiss",
+            requestId=str(uuid4()),
+        ),
+    )
+    analyzed = invoke("analyze_photo", {"snapshotId": saved["snapshotId"]})
+    assert (
+        not analyzed["people"]
+        and not analyzed["faces"]
+        and analyzed["dismissed"][0]["targetId"] == target
+    )
+    restored = invoke(
+        "correct_photo_observation",
+        dict(
+            common,
+            targetId=target,
+            revision=analyzed["dismissed"][0]["revision"],
+            action="undo",
+            requestId=str(uuid4()),
+        ),
+    )
+    assert len(restored["people"]) == len(restored["faces"]) == 1
+    assert (
+        restored["people"][0]["ownerLabel"] == "Fixture"
+        and restored["people"][0]["personObservationId"] == target
+    )
