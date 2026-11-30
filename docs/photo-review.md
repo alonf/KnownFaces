@@ -26,7 +26,7 @@ Photos and derived observations expire on the home host. The local maintenance l
 
 ## Actual ChatGPT acceptance
 
-On the saved photo screen, select an existing person or choose **Draw a box** and drag around the person. Enter the label and choose **Save label**. This also works when recognition was off. The owner label appears on that observation in the app and in the MCP `review_photo` response. Selecting that observation again lets the owner correct the label.
+On the saved photo screen, select an existing person or choose **Draw a person box** and drag around the person. Keyboard users can choose **Enter box coordinates** and specify the region in original image pixels. Enter the label and choose **Save label**. This also works when recognition was off. The owner label appears on that observation in the app and in the MCP `review_photo` response. Selecting that observation again lets the owner correct the label.
 
 The browser needs both delegated scopes `knownfaces.photo.view` and `knownfaces.label` for this edit. Grant labeling only to the configured owner's browser client using the production Entra preview with `--browser-label`, then apply its reviewed digest from the trusted workstation. Verify that only the single-user KnownFaces consent gains `knownfaces.label`. A view-only token can retrieve the photo and receives HTTP 403 on label submission. Labeling creates no reference, recognition result or sighting.
 

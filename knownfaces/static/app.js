@@ -89,6 +89,8 @@ function showPhoto(review, previewUrl, saveLabel) {
     }
     function choose(key, box, label) {
       drawing(false);
+        el("photo-coordinates").open = false;
+        for (const name of ["left","top","width","height"]) form.elements[name].value = "";
       target = key;
       mark(box);
       input.value = label || "";
@@ -116,6 +118,18 @@ function showPhoto(review, previewUrl, saveLabel) {
       return row;
     }));
     if (!editable) return;
+      el("photo-dimensions").textContent = `Original image: ${review.width} × ${review.height} pixels. Measure from the top left.`;
+      el("photo-use-box").onclick = () => {
+        const box = ["left","top","width","height"].map(name => form.elements[name].valueAsNumber);
+        const [x,y,w,h] = box;
+        if (!box.every(Number.isSafeInteger) || x < 0 || y < 0 || w < 1 || h < 1 || x+w > review.width || y+h > review.height) {
+          hint.textContent = "Enter four whole numbers that place the box inside the image.";
+          return;
+        }
+        for (const button of el("photo-people").querySelectorAll("button")) button.setAttribute("aria-pressed","false");
+        choose({box,revision:0},box,"");
+        input.focus();
+      };
     draw.onclick = () => {
       const enable = !overlay.classList.contains("drawing");
       drawing(enable);
