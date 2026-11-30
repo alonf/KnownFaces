@@ -211,6 +211,13 @@ def test_browser_denial_requires_a_real_sign_in_and_both_http_denials():
         "wrong-resource",
         "later404",
         "routine",
+        "azure403-ready",
+        "azure403-deadline",
+        "azure403-fingerprinted",
+        "azure403-wrong-fingerprint",
+        "azure403-routine",
+        "azure403-later",
+        "unattributed403",
     ],
 )
 def test_discovery_warmup_is_bounded_and_fingerprint_checked(monkeypatch, capsys, case):
@@ -247,17 +254,32 @@ def test_discovery_warmup_is_bounded_and_fingerprint_checked(monkeypatch, capsys
                     status = 404
                 if case == "unverified200":
                     mark = None
+                if case == "unattributed403" or (
+                    case.startswith("azure403-")
+                    and case != "azure403-later"
+                    and (len(calls) == 1 or case == "azure403-deadline")
+                ):
+                    status = 403
+                    mark = {
+                        "azure403-fingerprinted": sha,
+                        "azure403-wrong-fingerprint": "b" * 64,
+                    }.get(case)
             elif path in ("/mcp", "/photos/auth") or path.startswith(
                 "/v1/photo-review/"
             ):
                 status, mark = (200 if path == "/photos/auth" else 401), sha
                 if case == "later404":
                     status, mark = 404, None
+                if case == "azure403-later":
+                    status, mark = 403, None
             return SimpleNamespace(
                 status=status,
                 getheader={
                     "X-KnownFaces-Gateway-SHA256": mark,
                     "WWW-Authenticate": "Bearer",
+                    "x-ms-forbidden-ip": "192.0.2.1"
+                    if case.startswith("azure403-") and status == 403
+                    else None,
                 }.get,
                 read=lambda _: json.dumps(
                     {
@@ -276,22 +298,29 @@ def test_discovery_warmup_is_bounded_and_fingerprint_checked(monkeypatch, capsys
 
     def probe():
         release.verify_edge(
-            "site", sha, readiness_seconds=0 if case == "routine" else 5
+            "site",
+            sha,
+            readiness_seconds=0 if case in ("routine", "azure403-routine") else 5,
         )
 
-    if case == "ready":
+    if case in ("ready", "azure403-ready"):
         probe()
         assert len(calls) == 9 and calls[0] == calls[1] and clock[0] == 4
     else:
         with pytest.raises(SystemExit):
             probe()
-        assert len(calls) == (2 if case in ("later404", "deadline") else 1)
-        assert clock[0] == (5 if case == "deadline" else 0)
+        assert len(calls) == (
+            2
+            if case in ("later404", "deadline", "azure403-deadline", "azure403-later")
+            else 1
+        )
+        assert clock[0] == (5 if case in ("deadline", "azure403-deadline") else 0)
     log = capsys.readouterr().out
     assert (
         "attempt=1 elapsed=0.0s status=" in log
         and " fingerprint=" in log
         and sha not in log
+        and "192.0.2.1" not in log
     )
 
 
