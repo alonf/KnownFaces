@@ -198,3 +198,266 @@ def test_browser_denial_requires_a_real_sign_in_and_both_http_denials():
     })().catch(e=>{console.error(e);process.exitCode=1});
     """
     subprocess.run(["node", "-e", "const probe=" + PROBE + ";\n" + harness], check=True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ready",
+        "deadline",
+        "wrong",
+        "marked404",
+        "unverified200",
+        "wrong-resource",
+        "later404",
+        "routine",
+    ],
+)
+def test_discovery_warmup_is_bounded_and_fingerprint_checked(monkeypatch, capsys, case):
+    import json
+    from types import SimpleNamespace
+    from scripts import production_release as release
+
+    sha = "a" * 64
+    clock = [0]
+    calls = []
+
+    class Connection:
+        def __init__(self, host, timeout):
+            assert 0 < timeout <= 10
+
+        def request(self, method, path):
+            calls.append(path)
+
+        def close(self):
+            pass
+
+        def getresponse(self):
+            path = calls[-1]
+            status, mark = 404, None
+            if path.startswith("/.well-known"):
+                status, mark = 200, sha
+                if (
+                    len(calls) == 1 and case in {"ready", "routine"}
+                ) or case == "deadline":
+                    status, mark = 404, None
+                if case == "wrong":
+                    status, mark = 503, "b" * 64
+                if case == "marked404":
+                    status = 404
+                if case == "unverified200":
+                    mark = None
+            elif path in ("/mcp", "/photos/auth") or path.startswith(
+                "/v1/photo-review/"
+            ):
+                status, mark = (200 if path == "/photos/auth" else 401), sha
+                if case == "later404":
+                    status, mark = 404, None
+            return SimpleNamespace(
+                status=status,
+                getheader={
+                    "X-KnownFaces-Gateway-SHA256": mark,
+                    "WWW-Authenticate": "Bearer",
+                }.get,
+                read=lambda _: json.dumps(
+                    {
+                        "resource": "wrong"
+                        if case == "wrong-resource"
+                        else "https://site.azurewebsites.net/mcp"
+                    }
+                ).encode(),
+            )
+
+    monkeypatch.setattr(release.http.client, "HTTPSConnection", Connection)
+    monkeypatch.setattr(release.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        release.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    )
+
+    def probe():
+        release.verify_edge(
+            "site", sha, readiness_seconds=0 if case == "routine" else 5
+        )
+
+    if case == "ready":
+        probe()
+        assert len(calls) == 9 and calls[0] == calls[1] and clock[0] == 4
+    else:
+        with pytest.raises(SystemExit):
+            probe()
+        assert len(calls) == (2 if case in ("later404", "deadline") else 1)
+        assert clock[0] == (5 if case == "deadline" else 0)
+    log = capsys.readouterr().out
+    assert (
+        "attempt=1 elapsed=0.0s status=" in log
+        and " fingerprint=" in log
+        and sha not in log
+    )
+
+
+def test_reopen_patches_only_public_access_and_refuses_changed_ingress(monkeypatch):
+    import json
+    from scripts import azure_release as az
+
+    site = (
+        "/subscriptions/test/resourceGroups/example/providers/Microsoft.Web/sites/site"
+    )
+    calls = []
+
+    def arm(*args):
+        calls.append(args)
+
+    for state in [
+        ("Enabled", "Allow", "Deny"),
+        ("Disabled", "Deny", "Deny"),
+        ("Disabled", "Allow", "Allow"),
+    ]:
+        monkeypatch.setattr(az, "publication_ingress", lambda callback, resource: state)
+        with pytest.raises(SystemExit, match="ingress changed"):
+            az.reopen_public_access(arm, site)
+    assert calls == []
+    monkeypatch.setattr(
+        az,
+        "publication_ingress",
+        lambda callback, resource: ("Disabled", "Allow", "Deny"),
+    )
+    az.reopen_public_access(arm, site)
+    assert calls == [
+        (
+            "rest",
+            "--method",
+            "patch",
+            "--url",
+            "https://management.azure.com" + site + "?api-version=2024-11-01",
+            "--body",
+            json.dumps({"properties": {"publicNetworkAccess": "Enabled"}}),
+            "-o",
+            "none",
+        )
+    ]
+
+
+def test_reclosed_web_projection_requires_unchanged_production_settings_and_rules():
+    from copy import deepcopy
+    from scripts.azure_release import production_activation
+
+    settings = {"KF_EDGE_STATE": "production", "KF_PACKAGE_SHA": "installed"}
+    props = dict(
+        ipSecurityRestrictionsDefaultAction="Allow",
+        scmIpSecurityRestrictionsDefaultAction="Deny",
+        httpLoggingEnabled=False,
+        requestTracingEnabled=False,
+        detailedErrorLoggingEnabled=False,
+    )
+    before = dict(
+        props,
+        ipSecurityRestrictions=[
+            dict(ipAddress="Any", priority=2147483647, action="Allow")
+        ],
+    )
+    after = dict(
+        props,
+        ipSecurityRestrictions=[],
+        appSettings=[dict(name=k, value=v) for k, v in settings.items()],
+    )
+    change = dict(
+        resourceId="/site/config/web",
+        before=dict(properties=before),
+        after=dict(properties=after),
+    )
+
+    def check(c):
+        production_activation(c, digest(settings), "production", reopening=True)
+
+    check(change)
+    for side, field, value in [
+        ("before", "ipSecurityRestrictionsDefaultAction", "Deny"),
+        ("after", "scmIpSecurityRestrictionsDefaultAction", "Allow"),
+        ("after", "appSettings", []),
+        ("after", "httpLoggingEnabled", True),
+        (
+            "before",
+            "ipSecurityRestrictions",
+            [dict(ipAddress="Any", priority=200, action="Allow")],
+        ),
+        ("after", "linuxFxVersion", "other"),
+    ]:
+        changed = deepcopy(change)
+        changed[side]["properties"][field] = value
+        with pytest.raises(ValueError):
+            check(changed)
+
+
+def test_reclosure_requires_prior_approved_run_and_successful_emergency_close(
+    monkeypatch,
+):
+    import json
+    from scripts import resume_activation as resume
+
+    prior = dict(run="20", target="/site", blocked={"commit": "a" * 40})
+    opened = dict(
+        prior_run="20",
+        prior_digest=digest(prior),
+        run="30",
+        attempt="1",
+        workflow_sha="b" * 40,
+        target="/site",
+        active={"active_settings_sha": "c" * 64},
+    )
+    steps = {
+        "Verify current home release and policy": "success",
+        "Verify package and apply exact activation preview": "success",
+        "Verify running fingerprint and anonymous denial": "failure",
+        "Wait for authenticated and unauthorized access checks": "skipped",
+        "Reclose ingress on failed or incomplete activation": "success",
+    }
+    run = dict(
+        path=resume.WORKFLOW,
+        event="workflow_dispatch",
+        head_branch="main",
+        run_attempt=1,
+        conclusion="failure",
+        head_sha="b" * 40,
+    )
+    approval = dict(
+        state="approved",
+        user=dict(id=17),
+        comment="approve " + digest(opened),
+        environments=[dict(name="knownfaces-production")],
+    )
+
+    def api(path):
+        if path.endswith("/jobs"):
+            return {
+                "jobs": [
+                    dict(
+                        name="activate",
+                        steps=[dict(name=k, conclusion=v) for k, v in steps.items()],
+                    )
+                ]
+            }
+        if path.endswith("/approvals"):
+            return [approval]
+        return run
+
+    monkeypatch.setattr(resume, "github_api", api)
+    monkeypatch.setattr(
+        resume,
+        "download",
+        lambda repo, rid, name, folder: (Path(folder) / "resume.json").write_text(
+            json.dumps(opened)
+        ),
+    )
+    monkeypatch.setattr(resume.release, "check_activation", lambda *a, **kw: None)
+
+    def check():
+        return resume.reclosure_record("owner/repo", "30", prior, "17")
+
+    assert check()["settings_sha"] == "c" * 64
+    approval["comment"] = "approve other"
+    with pytest.raises(SystemExit, match="approval"):
+        check()
+    approval["comment"] = "approve " + digest(opened)
+    steps["Reclose ingress on failed or incomplete activation"] = "failure"
+    with pytest.raises(SystemExit, match="reclosure"):
+        check()

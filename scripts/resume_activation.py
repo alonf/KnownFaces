@@ -260,7 +260,11 @@ def main():
             *recovery_args(plan.get("reclosure")),
         )
     elif args.operation == "smoke":
-        release.verify_edge(env["KF_SITE"], active["gateway_sha"])
+        release.verify_edge(
+            env["KF_SITE"],
+            active["gateway_sha"],
+            readiness_seconds=release.ACTIVATION_READINESS_SECONDS,
+        )
     elif args.operation == "close":
         release.close_site(plan, env)
     else:

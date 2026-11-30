@@ -444,6 +444,25 @@ def inspect_plan(raw, inputs):
         if effect in {"Create", "Modify"} and not isinstance(change.get("after"), dict):
             raise ValueError("Missing full predicted resource")
         require_closed_site(kind, change, inputs)
+        if inputs.get("reopen_settings_sha"):
+            allowed_paths = (
+                {
+                    "properties.publicNetworkAccess",
+                    "properties.siteConfig.netFrameworkVersion",
+                    "properties.siteConfig.localMySqlEnabled",
+                }
+                if rid == site_id
+                else {"properties.appSettings", "properties.ipSecurityRestrictions"}
+            )
+            if any(
+                field.get("path") not in allowed_paths
+                for field in change.get("delta") or []
+            ):
+                raise ValueError("Unexpected property delta in reclosed site recovery")
+            if effect == "NoChange" and (
+                change.get("delta") or change.get("before") != change.get("after")
+            ):
+                raise ValueError("Inconsistent unchanged resource in recovery what-if")
         if (
             inputs["state"] in {"synthetic", "production", "rollback"}
             and effect == "Modify"
@@ -566,6 +585,22 @@ def publication_ingress(azure, site_id):
     ):
         raise SystemExit("Could not verify App Service ingress properties")
     return values
+
+
+def reopen_public_access(azure, site_id):
+    if publication_ingress(azure, site_id) != ("Disabled", "Allow", "Deny"):
+        raise SystemExit("Recovery ingress changed after what-if")
+    azure(
+        "rest",
+        "--method",
+        "patch",
+        "--url",
+        "https://management.azure.com" + site_id + "?api-version=2024-11-01",
+        "--body",
+        json.dumps({"properties": {"publicNetworkAccess": "Enabled"}}),
+        "-o",
+        "none",
+    )
 
 
 def blocked_package_account(azure, group, site_id):
@@ -1100,21 +1135,7 @@ def main():
                     raise SystemExit("Site changed after what-if")
                 checked_settings(binding, os.environ["KF_OPERATOR_CHECK"])
             if args.reopen_settings_sha:
-                if publication_ingress(azure, site_id) != ("Disabled", "Allow", "Deny"):
-                    raise SystemExit("Recovery ingress changed after what-if")
-                azure(
-                    "rest",
-                    "--method",
-                    "patch",
-                    "--url",
-                    "https://management.azure.com"
-                    + site_id
-                    + "?api-version=2024-11-01",
-                    "--body",
-                    json.dumps({"properties": {"publicNetworkAccess": "Enabled"}}),
-                    "-o",
-                    "none",
-                )
+                reopen_public_access(azure, site_id)
                 print("Applied reviewed publicNetworkAccess switch")
                 return
             azure(

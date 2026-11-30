@@ -291,7 +291,10 @@ def verify_gate(env, api):
         raise SystemExit("The owner gate must restrict deployment to main")
 
 
-def verify_edge(site, gateway_sha, *, attempts=10, readiness_seconds=180):
+ACTIVATION_READINESS_SECONDS = 180
+
+
+def verify_edge(site, gateway_sha, *, attempts=10, readiness_seconds=0):
     # Never follow redirects, retain photos, or send tokens during a public smoke test.
     if not re.fullmatch("[0-9a-f]{64}", gateway_sha):
         raise SystemExit("Invalid approved gateway fingerprint")
@@ -309,7 +312,7 @@ def verify_edge(site, gateway_sha, *, attempts=10, readiness_seconds=180):
         ("POST", "/v1/snapshots", 404),
         ("GET", "/media/image", 404),
     ]:
-        discovery = path == discovery_path
+        discovery = path == discovery_path and readiness_seconds > 0
         attempt = 0
         while True:
             remaining = readiness_seconds - (time.monotonic() - started)
@@ -345,6 +348,8 @@ def verify_edge(site, gateway_sha, *, attempts=10, readiness_seconds=180):
                         response.getheader("WWW-Authenticate") or ""
                     ):
                         raise SystemExit("Missing MCP bearer challenge")
+                    if discovery and time.monotonic() - started >= readiness_seconds:
+                        raise SystemExit("Discovery readiness deadline expired")
                     break
                 startup_404 = (
                     discovery and response.status == 404 and fingerprint is None
@@ -564,7 +569,11 @@ def main():
     elif args.operation == "close":
         close_site(bundle, env)
     else:
-        verify_edge(site, bundle["blocked"]["gateway_sha"])
+        verify_edge(
+            site,
+            bundle["blocked"]["gateway_sha"],
+            readiness_seconds=ACTIVATION_READINESS_SECONDS,
+        )
         print(
             "Verified HTTPS routes and running gateway SHA-256",
             bundle["blocked"]["gateway_sha"],
