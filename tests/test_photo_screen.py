@@ -53,14 +53,24 @@ def courtyard():
 @pytest.mark.parametrize("flow", ["internet"], indirect=True)
 def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: F811
     playwright = pytest.importorskip("playwright.sync_api")
-    invoke, _, _, policy_file = flow
+    invoke, _, store, policy_file = flow
     policy = RemotePolicy.load(policy_file)
     monkeypatch.setattr(
         photo_store, "body_boxes", lambda im: [[148, 130, 75, 227], [425, 149, 70, 232]]
     )
     import numpy as np
+    from uuid import uuid4
     from knownfaces.vision import Face
     from test_ring import Vision
+
+    candidate = str(uuid4())
+    with store.connection(write=True) as db:
+        db.execute("INSERT INTO people VALUES(?,?)", (candidate, "Fixture Bob"))
+    monkeypatch.setattr(
+        photo_store.PhotoStore,
+        "matches",
+        lambda self, db, faces: {0: (candidate, 0.97)},
+    )
 
     monkeypatch.setattr(
         Vision,
@@ -69,11 +79,17 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
             "image/jpeg",
             [
                 Face(
+                    [165, 137, 38, 45],
+                    0.98,
+                    np.eye(128, dtype=np.float32)[1],
+                    b"fixture",
+                ),
+                Face(
                     [441, 158, 38, 45],
                     0.98,
                     np.eye(128, dtype=np.float32)[0],
                     b"fixture",
-                )
+                ),
             ],
         ),
     )
@@ -93,6 +109,7 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
         ),
     )
     assert record["people"][0]["result"] == "confirmed"
+    assert record["people"][0]["modelMatch"]["personId"] == candidate
     origin = policy.resource.removesuffix("/mcp")
     output = Path(os.getenv("KF_REVIEW_SCREENSHOTS", tmp_path))
     output.mkdir(exist_ok=True, parents=True)
@@ -206,6 +223,8 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
                 page.locator(".review-card").first.click()
             page.wait_for_url(saved["reviewUrl"])
             page.locator("#photo-preview[src^=blob]").evaluate("img=>img.decode()")
+            page.locator("#photo-people button").first.click()
+            playwright.expect(page.locator("#wrong-match")).to_be_hidden()
             page.locator("#photo-people button").nth(1).click()
             assert page.locator("#photo-actions").is_visible()
             assert page.evaluate(

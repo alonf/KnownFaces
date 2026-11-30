@@ -1,11 +1,37 @@
 import copy
 import json
+import sqlite3
+from contextlib import closing
 
 import pytest
 
 from scripts import production_release as release
 from scripts.azure_release import digest, release_parameters
 from scripts.release_identity_gate import check
+from scripts.verify_gallery_restore import verify_restore
+
+
+@pytest.mark.parametrize("person", [1, 2])
+def test_gallery_restore_checks_a_disposable_copy(tmp_path, person):
+    backup = tmp_path / "gallery.db"
+    with closing(sqlite3.connect(backup)) as db:
+        db.executescript("""
+            CREATE TABLE people(id INTEGER PRIMARY KEY);
+            CREATE TABLE samples(id INTEGER PRIMARY KEY);
+            CREATE TABLE snapshots(id INTEGER PRIMARY KEY);
+            CREATE TABLE ring_sightings(person INTEGER REFERENCES people);
+            INSERT INTO people VALUES(1);
+        """)
+        db.execute("INSERT INTO ring_sightings VALUES(?)", (person,))
+        db.commit()
+    original = backup.read_bytes()
+    if person == 1:
+        verify_restore(backup)
+    else:
+        with pytest.raises(ValueError, match="foreign key"):
+            verify_restore(backup)
+    assert backup.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [backup]
 
 
 @pytest.fixture

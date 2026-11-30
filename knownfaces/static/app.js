@@ -117,7 +117,7 @@ function showPhoto(review, previewUrl, saveLabel) {
   function choose(key, box, label, item = null) {
     selected = item;
     actions.hidden = !editable || !item;
-    el("wrong-match").hidden = !item?.modelMatch;
+    el("wrong-match").hidden = item?.result !== "match" || !item.modelMatch;
     el("undo-target").hidden = !item?.canUndo;
     drawing(false);
     el("photo-coordinates").open = false;
@@ -226,7 +226,7 @@ function showPhoto(review, previewUrl, saveLabel) {
       ["undo-target", "undo"],
     ]) {
       el(id).onclick = run(async () => {
-        if (!selected) return;
+        if (!selected || (action === "reject" && selected.result !== "match")) return;
         const extra =
           action === "reject"
             ? { candidateId: selected.modelMatch.personId }

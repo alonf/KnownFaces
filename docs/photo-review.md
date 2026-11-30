@@ -44,6 +44,10 @@ iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAMklEQVR4nO3NMQEAIBCAQLR/5zcCLr9x
 
 ## Reviewing and correcting observations
 
+Pending and failed photos stay in Needs review even when every current region has a confirmed name. Once analysis succeeds, unresolved observations determine queue membership. The screen offers **Wrong match** only for a displayed model suggestion. Rejecting a candidate through MCP preserves any confirmed owner name unless the owner supplies a replacement.
+
+Before the home service updates, the workstation backup step restores the release's standalone gallery backup into a private temporary directory on the guest. It compares the restored bytes, checks SQLite integrity and foreign keys, and exercises a rolled-back sighting-index write on the scratch database. A failed restore stops the release before the backup receipt. To repeat the rehearsal, run `python3 scripts/verify_gallery_restore.py /path/to/closed/gallery.db` on the backup host with access to the private backup directory.
+
 Open the app URL from `knownfaces_app` for the owner's Needs review and Recent collections. Follow the individual `reviewUrl` to return to the saved photo after sign-in. Each numbered region has an equivalent keyboard-selectable row. A face without a linked body has its own row.
 
 - **Name or correct** saves an owner-provided label using `label_person`. A unique exact name in the authorized gallery may attribute the sighting to that identity. A new or ambiguous name stays an observation label.

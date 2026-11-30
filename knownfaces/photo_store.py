@@ -183,7 +183,10 @@ def view(photo, review, db):
                     and decision["candidate"] == raw["personId"]
                 ):
                     item.update(modelMatch=None, modelResult="no_match")
-                name, person = decision["name"], decision["person"]
+                # A rejection changes the model evidence. Only an explicit name
+                # (or a label edit, including a clear) changes the owner's assertion.
+                if decision["action"] == "label" or decision["name"] is not None:
+                    name, person = decision["name"], decision["person"]
         item["ownerLabel"] = name
         match = item.get("modelMatch")
         if name:
@@ -255,9 +258,8 @@ def view(photo, review, db):
         people=people,
         faces=faces,
         dismissed=dismissed,
-        needsReview=any(t["result"] not in ("confirmed", "match") for t in active)
-        or status in ("pending", "failed")
-        and not active,
+        needsReview=photo["status"] in ("pending", "failed")
+        or any(t["result"] not in ("confirmed", "match") for t in active),
         appUrl=review.app_origin + "/photos",
         reviewUrl=review.app_origin
         + ("/photos/" if review.network == "internet" else "/?snapshot=")

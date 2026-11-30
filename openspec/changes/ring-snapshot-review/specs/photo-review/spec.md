@@ -69,9 +69,13 @@ The service SHALL preserve model evidence and project reversible owner correctio
 
 #### Scenario: Reject or undo a candidate
 - **WHEN** the owner rejects a candidate for a person or unlinked face using its current revision
-- **THEN** the effective result is Unknown or the supplied owner-confirmed name, reanalysis respects the rejection, and undo restores the previous decision
+- **THEN** the effective result uses the existing or explicitly supplied owner-confirmed name, or Unknown if neither exists, reanalysis respects the rejection, and undo restores the previous decision
 
-#### Scenario: Concurrent edits
+#### Scenario: Rejection after owner confirmation
+- **WHEN** an owner-confirmed label already exists and the underlying model candidate is rejected without an explicit replacement
+- **THEN** the label, its confirmed identity and every other observation remain intact
+
+#### Scenario: Concurrent writes
 - **WHEN** a write is replayed or competes with another edit
 - **THEN** the same request ID changes the observation once and conflicting stale edits fail
 
@@ -81,3 +85,7 @@ The existing app SHALL present authorized, paginated Needs review and Recent pho
 #### Scenario: Open a photo on a phone
 - **WHEN** the owner signs in from the home or an exact photo link
 - **THEN** the original destination opens and keyboard or touch can select and correct an observation with a label grant
+
+#### Scenario: Unfinished analysis
+- **WHEN** analysis is pending or failed and every current observation has an owner-confirmed label
+- **THEN** the photo remains in Needs review until successful analysis resolves the outstanding review criteria

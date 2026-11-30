@@ -181,6 +181,10 @@ docker exec knownfaces-home-local-1 python -m knownfaces.manage backup "$file"
 docker cp "knownfaces-home-local-1:$file" "$dir/gallery.db"
 chmod 0600 "$dir/gallery.db"
 KF_BACKUP""")
+    guest(
+        f"sudo -n python3 - /var/backups/knownfaces/{run_id}/gallery.db",
+        data=Path(__file__).with_name("verify_gallery_restore.py").read_bytes(),
+    )
 
 
 def wait_steps(repo, bundle, names):
