@@ -374,6 +374,13 @@ def test_reclosed_web_projection_requires_unchanged_production_settings_and_rule
         ("before", "ipSecurityRestrictionsDefaultAction", "Deny"),
         ("after", "scmIpSecurityRestrictionsDefaultAction", "Allow"),
         ("after", "appSettings", []),
+        ("after", "appSettings", after["appSettings"] * 2),
+        ("before", "ipSecurityRestrictions", before["ipSecurityRestrictions"] * 2),
+        (
+            "before",
+            "ipSecurityRestrictions",
+            [before["ipSecurityRestrictions"][0] | {"headers": {"example": ["x"]}}],
+        ),
         ("after", "httpLoggingEnabled", True),
         (
             "before",

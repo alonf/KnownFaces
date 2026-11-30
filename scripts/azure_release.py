@@ -165,10 +165,25 @@ def production_activation(
         ):
             raise ValueError("ARM and live settings disagree")
         for cfg in (old, new):
-            cfg.pop("appSettings", None)
+            rows = cfg.pop("appSettings", [])
+            if reopening and (
+                any(set(row) != {"name", "value"} for row in rows)
+                or len({row["name"] for row in rows}) != len(rows)
+            ):
+                raise ValueError("Unexpected or duplicate app setting")
             cfg.pop("ipSecurityRestrictionsDefaultAction")
             # App Service synthesizes a final default rule when no custom rules exist.
             rules = cfg.pop("ipSecurityRestrictions", [])
+            if reopening and (
+                len(rules) > 1
+                or any(
+                    set(rule) - {"ipAddress", "action", "priority", "name", "description"}
+                    or rule.get("name", "Allow all") != "Allow all"
+                    or rule.get("description", "Allow all access") != "Allow all access"
+                    for rule in rules
+                )
+            ):
+                raise ValueError("Unexpected custom ingress rule")
             if any(
                 rule.get("ipAddress") != "Any"
                 or rule.get("priority") != 2147483647
