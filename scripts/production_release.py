@@ -255,13 +255,21 @@ def check_owner_review(seal, env, api):
     if not re.fullmatch(r"[0-9]+", owner):
         raise SystemExit("Missing configured release owner")
     approvals = api(repo + "/actions/runs/" + env["GITHUB_RUN_ID"] + "/approvals")
-    if not any(
-        row["state"] == "approved"
-        and str(row["user"]["id"]) == owner
-        and row.get("comment") == "approve " + seal
-        and any(e["name"] == "knownfaces-production" for e in row["environments"])
+    owner_approvals = [
+        row
         for row in approvals
+        if row["state"] == "approved"
+        and str(row["user"]["id"]) == owner
+        and any(e["name"] == "knownfaces-production" for e in row["environments"])
+    ]
+    if not any(
+        row.get("comment") == "approve " + seal for row in owner_approvals
     ):
+        if any(not row.get("comment") for row in owner_approvals):
+            raise SystemExit(
+                "Owner approval is missing the required comment. Dispatch a fresh release and "
+                "paste the exact approve <digest> line from its run summary."
+            )
         raise SystemExit("Expected owner approval for this exact release digest")
 
 
@@ -520,6 +528,11 @@ def main():
         with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
             print("## Production release review", file=f)
             print(
+                f"\n**Required deployment approval comment:** `approve {seal}`\n\n"
+                "Paste this entire line into the approval comment; approving without it fails.",
+                file=f,
+            )
+            print(
                 f"\nRelease `{env['GITHUB_SHA']}` · {bundle['mode']} · target `{bundle['target']}`",
                 file=f,
             )
@@ -546,7 +559,7 @@ def main():
                 file=f,
             )
             print(
-                f"\nApprove with comment `approve {seal}`. Use this digest and run {bundle['run']} on the trusted workstation.",
+                f"\nUse the release digest above and run {bundle['run']} on the trusted workstation.",
                 file=f,
             )
         return

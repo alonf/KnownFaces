@@ -1,5 +1,6 @@
 import copy
 import json
+import sys
 
 import pytest
 
@@ -100,6 +101,11 @@ def test_approval_is_for_this_owner_digest_main_and_run(inputs):
     with pytest.raises(SystemExit):
         release.check_approval(dict(bundle, mode="routine"), seal, env, api)
     release.check_approval(bundle, seal, {**env, "GITHUB_ACTOR_ID": "17"}, api)
+    for comment in ("", None):
+        approval["comment"] = comment
+        with pytest.raises(SystemExit, match="missing the required comment"):
+            release.check_approval(bundle, seal, env, api)
+    approval["comment"] = "approve " + seal
     for field, value in [
         ("comment", "approve"),
         ("user", {"id": 22}),
@@ -121,6 +127,31 @@ def test_approval_is_for_this_owner_digest_main_and_run(inputs):
     branch["protected"] = False
     with pytest.raises(SystemExit):
         release.check_approval(bundle, seal, env, api)
+
+
+def test_bundle_summary_displays_exact_required_approval(inputs, monkeypatch, tmp_path):
+    pre, mode, env = inputs
+    directory = tmp_path / "release"
+    directory.mkdir()
+    (directory / "preview.json").write_text(json.dumps(pre))
+    summary, output = tmp_path / "summary", tmp_path / "output"
+    for key, value in {
+        **env,
+        "RUNNER_TEMP": str(tmp_path),
+        "RELEASE_MODE": mode,
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "GITHUB_OUTPUT": str(output),
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sys, "argv", ["production_release", "bundle"])
+    monkeypatch.setattr(release, "verify_gate", lambda *args: None)
+    monkeypatch.setattr(release, "baseline_settings", lambda env: "9" * 64)
+
+    release.main()
+
+    seal = digest(json.loads((directory / "release.json").read_text()))
+    assert output.read_text() == f"digest={seal}\n"
+    assert f"**Required deployment approval comment:** `approve {seal}`" in summary.read_text()
 
 
 def test_activation_rejects_foreign_resources_or_drift(inputs):

@@ -1198,7 +1198,10 @@ def main():
             if args.record:
                 args.record.write_text(public, encoding="utf-8")
             print(public)
-            print("Approval digest", seal)
+            if args.operation == "preflight":
+                print("Preflight digest (not the release approval digest)", seal)
+            else:
+                print("Approval digest", seal)
 
 
 if __name__ == "__main__":
