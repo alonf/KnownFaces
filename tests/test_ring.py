@@ -131,6 +131,7 @@ def flow(tmp_path, monkeypatch, request):
 
         invoke.http = remote
         invoke.token = token
+        invoke.verifier = verifier
         invoke.remote_app = remote.app
         invoke.bearer = token(scopes)
         yield invoke, ui, db, policyfile
@@ -662,9 +663,6 @@ def test_internet_snapshot_authorization(flow):
     ):
         assert http.get(blocked, headers=good).status_code == 404
     assert http.post("/v1/photo-review/" + sid, headers=good).status_code == 404
-    from knownfaces.photo_store import PhotoStore, owner_id
-
-    actor = owner_id(policy)
     revoked = policy.model_copy(
         update={
             "photo_review": policy.photo_review.model_copy(
@@ -672,16 +670,16 @@ def test_internet_snapshot_authorization(flow):
             )
         }
     )
-    from knownfaces.store import Missing
-
-    with pytest.raises(Missing):
-        PhotoStore(store.path, None, revoked).read(actor, sid, True)
+    endpoints = ["/v1/photo-review/" + sid + suffix for suffix in ("", "/preview")]
+    with TestClient(
+        build_remote(revoked, store, invoke.verifier), base_url=policy.resource[:-4]
+    ) as restricted:
+        for endpoint in endpoints:
+            assert restricted.get(endpoint, headers=good).status_code == 404
     with store.connection(write=True) as db:
         db.execute("UPDATE ring_photos SET expires='2000' WHERE id=?", (sid,))
-    assert (
-        http.get("/v1/photo-review/" + sid + "/preview", headers=good).status_code
-        == 404
-    )
+    for endpoint in endpoints:
+        assert http.get(endpoint, headers=good).status_code == 404
 
 
 def test_read_can_be_revoked_while_intake_remains_enabled(flow):

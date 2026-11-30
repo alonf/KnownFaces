@@ -278,8 +278,9 @@ def main():
     owner()
     site, account = target(env)
     base = env["KF_ROUTINE_BASE"]
+    controls = env.get("KF_ROUTINE_POLICY_BASE") or base
     if args.operation == "deploy":
-        eligible(base, sha)
+        eligible(controls, sha)
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         if args.operation == "deploy":
@@ -340,10 +341,31 @@ def main():
             "Missing package descriptor",
         )
         if args.operation == "deploy":
+            good = state["good"]
+            require(
+                re.fullmatch("[a-f0-9]{40}", good["commit"]), "Invalid installed commit"
+            )
+            if not state.get("candidate") and not subprocess.check_output(
+                ["git", "diff", "--name-only", good["commit"], sha, "--", "gateway"]
+            ):
+                source = subprocess.check_output(
+                    ["git", "show", good["commit"] + ":gateway/gateway.cjs"]
+                )
+                expected = hashlib.sha256(
+                    ("// KnownFaces release " + good["commit"] + "\n").encode()
+                    + source.replace(b"\r\n", b"\n")
+                ).hexdigest()
+                require(
+                    good["code"] == expected, "Unexpected installed gateway descriptor"
+                )
+                verify_edge(site, expected, attempts=1)
+                print("Verified existing gateway", good["commit"], "for release", sha)
+                return
             storage.package(ref)
         else:
             previous = ref["commit"]
-            eligible(base, previous)
+            if previous != base:
+                eligible(controls, previous)
             source = subprocess.check_output(
                 ["git", "show", previous + ":gateway/gateway.cjs"]
             )

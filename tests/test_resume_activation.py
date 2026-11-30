@@ -305,7 +305,8 @@ def test_discovery_warmup_is_bounded_and_fingerprint_checked(monkeypatch, capsys
 
     if case in ("ready", "azure403-ready"):
         probe()
-        assert len(calls) == 9 and calls[0] == calls[1] and clock[0] == 4
+        assert calls[0] == calls[1] and clock[0] == 4
+        assert "/v1/snapshots/00000000-0000-4000-8000-000000000001/image" in calls
     else:
         with pytest.raises(SystemExit):
             probe()

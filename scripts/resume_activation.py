@@ -134,7 +134,7 @@ def reclosed_after_failed_check(repo, run, opened, steps, job_id, owner):
         page += 1
 
 
-def reclosure_record(repo, rid, prior, owner):
+def reclosure_record(repo, rid, prior, owner, *, automated_access=False):
     if not rid:
         return None
     with tempfile.TemporaryDirectory() as tmp:
@@ -156,7 +156,16 @@ def reclosure_record(repo, rid, prior, owner):
         or opened["prior_run"] != prior["run"]
         or opened["prior_digest"] != digest(prior)
         or opened["target"] != prior["target"]
-        or not reclosed_after_failed_check(repo, run, opened, steps, job["id"], owner)
+        or not (
+            # The owner-dispatch path replaces the entire historic browser gate.
+            # It still requires the successful package check, smoke and reclosure,
+            # plus an independent current policy/consent check before opening.
+            automated_access
+            and all(
+                steps.get(k) == v for k, v in RECLOSED_AFTER_UNANSWERED_ACCESS.items()
+            )
+            or reclosed_after_failed_check(repo, run, opened, steps, job["id"], owner)
+        )
     ):
         raise SystemExit(
             "Expected verified open, a failed smoke, interrupted sign-in or unanswered access check, and successful reclosure of this release"

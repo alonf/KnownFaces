@@ -902,6 +902,9 @@ def main():
         "--installed-release",
         help="Activate the immutable package of a previously installed revision",
     )
+    cli.add_argument(
+        "--installed-manifest", type=Path, help="Previously verified publication record"
+    )
     cli.add_argument("--approved", type=Path)
     cli.add_argument("--digest")
     args = cli.parse_args()
@@ -1008,7 +1011,21 @@ def main():
             settings_sha = checked_settings(
                 binding, os.environ.get("KF_OPERATOR_CHECK", "")
             )
-    _, package_sha, code_sha = package(commit) if args.installed_release else package()
+    if args.installed_manifest:
+        if not args.installed_release or not args.reopen_settings_sha:
+            cli.error("Installed manifests are restricted to activation-only recovery")
+        ref = json.loads(args.installed_manifest.read_bytes())["blocked"]
+        package_sha, code_sha = ref["package_sha"], ref["gateway_sha"]
+        if (
+            ref["commit"] != commit
+            or ref["state"] != "production-blocked"
+            or not all(re.fullmatch("[0-9a-f]{64}", v) for v in (package_sha, code_sha))
+        ):
+            cli.error("Invalid installed publication record")
+    else:
+        _, package_sha, code_sha = (
+            package(commit) if args.installed_release else package()
+        )
     rollback = state in {"rollback", "rollback-blocked"}
     if bool(args.baseline) != rollback:
         cli.error(

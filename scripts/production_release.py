@@ -310,6 +310,7 @@ def verify_edge(site, gateway_sha, *, attempts=10, readiness_seconds=0):
         ("GET", photo + "/preview", 401),
         ("GET", "/admin", 404),
         ("POST", "/v1/snapshots", 404),
+        ("GET", "/v1/snapshots/00000000-0000-4000-8000-000000000001/image", 404),
         ("GET", "/media/image", 404),
     ]:
         discovery = path == discovery_path

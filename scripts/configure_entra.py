@@ -96,9 +96,14 @@ def load_state(graph, site, marker, production):
             ):
                 raise SystemExit("Unexpected federated browser credential")
             if sp and role != "api":
-                grant = one(
-                    rows(graph, "oauth2PermissionGrants", f"clientId eq '{sp['id']}'")
+                consents = rows(
+                    graph, "oauth2PermissionGrants", f"clientId eq '{sp['id']}'"
                 )
+                if any(row.get("consentType") == "AllPrincipals" for row in consents):
+                    raise SystemExit(
+                        f"Tenant-wide consent found on the dedicated {role} client"
+                    )
+                grant = one(consents)
                 if rows(graph, f"servicePrincipals/{sp['id']}/appRoleAssignments"):
                     raise SystemExit(f"Unexpected application permissions for {role}")
         state[role] = dict(app=app, sp=sp, grant=grant)
