@@ -4,6 +4,7 @@
 .github/workflows/azure.yml
 .github/workflows/ci.yml
 .github/workflows/production.yml
+.github/workflows/resume-activation.yml
 .github/workflows/routine.yml
 .gitignore
 Dockerfile
@@ -108,6 +109,9 @@ scripts/production_operator.py
 scripts/production_release.py
 scripts/publish_gateway.py
 scripts/release_identity_gate.py
+scripts/resume_activation.py
+scripts/resume_browser.py
+scripts/resume_operator.py
 scripts/routine.py
 scripts/routine_home.py
 scripts/source_review.py
@@ -120,6 +124,7 @@ tests/test_loader.py
 tests/test_mixed.py
 tests/test_release.py
 tests/test_remote.py
+tests/test_resume_activation.py
 tests/test_ring.py
 tests/test_routine.py
 tests/test_service.py

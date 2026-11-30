@@ -128,7 +128,7 @@ def activation_only(change, target="synthetic"):
         raise ValueError("Activation has unrelated changes")
 
 
-def production_activation(change, settings_sha, target):
+def production_activation(change, settings_sha, target, *, production_site_id=None):
     """Prove the final switch against the effective settings omitted from ARM's before image."""
     before, after = (copy.deepcopy(change[key]) for key in ("before", "after"))
     old, new = before["properties"], after["properties"]
@@ -176,7 +176,21 @@ def production_activation(change, settings_sha, target):
             or new.pop("publicNetworkAccess", None) != "Enabled"
         ):
             raise ValueError("Expected the reviewed public access switch")
-        # App Service echoes these two Linux-irrelevant platform defaults on PUT.
+        # ARM may populate the parent's omitted .NET default on this Linux Node site.
+        if (
+            production_site_id == change["resourceId"].lower()
+            and target == "production"
+            and all(s.get("kind") == "app,linux" for s in (before, after))
+            and all(
+                p.get("reserved") is True
+                and p.get("siteConfig", {}).get("linuxFxVersion") == "NODE|22-lts"
+                for p in (old, new)
+            )
+            and "netFrameworkVersion" not in old["siteConfig"]
+            and new["siteConfig"].get("netFrameworkVersion") == "v4.6"
+        ):
+            del new["siteConfig"]["netFrameworkVersion"]
+        # Preserve the previously verified platform defaults.
         for key, default in (
             ("localMySqlEnabled", False),
             ("netFrameworkVersion", "v4.0"),
@@ -436,6 +450,10 @@ def inspect_plan(raw, inputs):
                     inputs["parameters"]["edgeState"]
                     if inputs["state"] == "rollback"
                     else "production",
+                    production_site_id=site_id
+                    if inputs["state"] == "production"
+                    and inputs.get("production_site_id") == site_id
+                    else None,
                 )
                 if inputs["state"] == "production" and rid == site_id + "/config/web":
                     settings = change["after"]["properties"]["appSettings"]
@@ -780,6 +798,10 @@ def main():
         help="Ask ARM to validate deployment permissions without deployment",
     )
     cli.add_argument("--record", type=Path)
+    cli.add_argument(
+        "--installed-release",
+        help="Activate the immutable package of a previously installed revision",
+    )
     cli.add_argument("--approved", type=Path)
     cli.add_argument("--digest")
     args = cli.parse_args()
@@ -819,6 +841,30 @@ def main():
     )
     commit = run(["git", "rev-parse", "HEAD"]).decode().strip()
     run(["git", "diff", "--quiet", "HEAD", "--", "."])
+    if args.installed_release:
+        if (
+            state != "production"
+            or args.operation
+            not in {"operator-check", "preview", "activate-production"}
+            or not re.fullmatch("[0-9a-f]{40}", args.installed_release)
+        ):
+            cli.error(
+                "Installed release selection is restricted to production activation"
+            )
+        run(["git", "merge-base", "--is-ancestor", args.installed_release, commit])
+        run(
+            [
+                "git",
+                "diff",
+                "--quiet",
+                args.installed_release,
+                commit,
+                "--",
+                "gateway",
+                "infra/review-edge.bicep",
+            ]
+        )
+        commit = args.installed_release
     az = azure_cli()
 
     def azure(*command):
@@ -854,7 +900,7 @@ def main():
             settings_sha = checked_settings(
                 binding, os.environ.get("KF_OPERATOR_CHECK", "")
             )
-    _, package_sha, code_sha = package()
+    _, package_sha, code_sha = package(commit) if args.installed_release else package()
     rollback = state in {"rollback", "rollback-blocked"}
     if bool(args.baseline) != rollback:
         cli.error(
@@ -913,6 +959,8 @@ def main():
         }
         if production_release and args.operation != "preflight":
             inputs["settings_sha"] = settings_sha
+            pins = json.loads(os.environ.get("KF_PUBLISH_TARGETS") or "{}")
+            inputs["production_site_id"] = pins.get("production", "").lower()
         deployment = [
             "-g",
             group,

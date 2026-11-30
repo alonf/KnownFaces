@@ -77,16 +77,20 @@ def baseline_settings(env):
     if env.get("KF_BASELINE_OVERRIDE"):
         return env["KF_BASELINE_OVERRIDE"]
     repo = env["GITHUB_REPOSITORY"]
-    runs = github_api(
-        f"repos/{repo}/actions/workflows/production.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=1"
-    )["workflow_runs"]
+    runs = []
+    for workflow in ("production.yml", "resume-activation.yml"):
+        rows = github_api(
+            f"repos/{repo}/actions/workflows/{workflow}/runs?branch=main&event=workflow_dispatch&status=success&per_page=1"
+        )["workflow_runs"]
+        for row in rows:
+            if (
+                row["run_attempt"] != 1
+                or row["path"] != ".github/workflows/" + workflow
+            ):
+                raise SystemExit("Unexpected baseline workflow")
+            runs.append(row)
     if runs:
-        prior = runs[0]
-        if (
-            prior["run_attempt"] != 1
-            or prior["path"] != ".github/workflows/production.yml"
-        ):
-            raise SystemExit("Unexpected baseline workflow")
+        prior = max(runs, key=lambda r: (r["updated_at"], r["id"]))
         with tempfile.TemporaryDirectory() as temp:
             subprocess.run(
                 [
@@ -104,10 +108,26 @@ def baseline_settings(env):
                 check=True,
             )
             record = read(Path(temp) / "baseline.json")
+        installed = prior["head_sha"]
+        if prior["path"] == ".github/workflows/resume-activation.yml":
+            if record.get("workflow_sha") != prior["head_sha"] or not re.fullmatch(
+                r"[1-9][0-9]*", record.get("prior_run", "")
+            ):
+                raise SystemExit("Unexpected resumed baseline provenance")
+            source = github_api(f"repos/{repo}/actions/runs/{record['prior_run']}")
+            if (
+                source["path"] != ".github/workflows/production.yml"
+                or source["head_branch"] != "main"
+                or source["run_attempt"] != 1
+                or source["event"] != "workflow_dispatch"
+                or source["conclusion"] != "failure"
+            ):
+                raise SystemExit("Unexpected source of installed baseline")
+            installed = source["head_sha"]
         if (
             record["target"]
             != json.loads(env["KF_PUBLISH_TARGETS"])["production"].lower()
-            or record["commit"] != prior["head_sha"]
+            or record["commit"] != installed
         ):
             raise SystemExit("Previous baseline target or commit mismatch")
         return record["settings_sha"]
@@ -205,6 +225,10 @@ def check_activation(bundle, active):
 
 def check_approval(bundle, seal, env, api):
     check_bundle(bundle, seal, env)
+    check_owner_review(seal, env, api)
+
+
+def check_owner_review(seal, env, api):
     repo = "repos/" + env["GITHUB_REPOSITORY"]
     current = api(repo + "/branches/main")
     if not current["protected"] or current["commit"]["sha"] != env["GITHUB_SHA"]:
@@ -376,9 +400,9 @@ def read_receipt(rows, bundle, stage, owner):
     return dict(binding=binding, settings_sha=settings, checked=checked)
 
 
-def wait_receipt(bundle, stage, env):
+def wait_receipt(bundle, stage, env, timeout=3600):
     path = f"repos/{env['GITHUB_REPOSITORY']}/commits/{env['GITHUB_SHA']}/statuses?per_page=100"
-    end = time.monotonic() + 3600
+    end = time.monotonic() + timeout
     while time.monotonic() < end:
         receipt = read_receipt(github_api(path), bundle, stage, env["KF_OWNER_ID"])
         if receipt:

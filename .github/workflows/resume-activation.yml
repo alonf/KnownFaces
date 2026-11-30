@@ -1,0 +1,107 @@
+name: Resume verified KnownFaces activation
+on:
+  workflow_dispatch:
+    inputs:
+      prior_run:
+        description: Production run that stopped at the final activation preview
+        required: true
+      plan:
+        description: Installed-release activation what-if SHA-256 from the workstation
+        required: true
+      evidence:
+        description: Fresh sanitized operator-check JSON for the installed revision
+        required: true
+permissions: {}
+concurrency:
+  group: knownfaces-azure
+  cancel-in-progress: false
+env:
+  KF_OWNER_ID: ${{ vars.KF_RELEASE_OWNER_ID }}
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  preview:
+    if: vars.KF_SINGLE_OPERATOR == 'enabled' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' && github.actor_id == vars.KF_RELEASE_OWNER_ID
+    environment: knownfaces-preview
+    runs-on: ubuntu-24.04
+    permissions: {actions: read, contents: read, id-token: write}
+    env:
+      KF_GROUP: ${{ secrets.KF_GROUP }}
+      KF_SITE: ${{ secrets.KF_SITE }}
+      KF_LOCATION: ${{ secrets.KF_LOCATION }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      KF_PUBLISH_TARGETS: ${{ secrets.KF_PUBLISH_TARGETS }}
+    outputs:
+      digest: ${{ steps.review.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - run: bash scripts/install-bicep.sh
+      - id: review
+        env:
+          EXPECTED_CLIENT: ${{ secrets.AZURE_CLIENT_ID }}
+          PRIOR_RUN: ${{ inputs.prior_run }}
+          EXPECTED_PLAN: ${{ inputs.plan }}
+          KF_OPERATOR_CHECK: ${{ inputs.evidence }}
+        run: |
+          test "$(az account show --query user.name -o tsv)" = "$EXPECTED_CLIENT"
+          python3 -m scripts.resume_activation prepare
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: reviewed-activation
+          path: ${{ runner.temp }}/activation/resume.json
+          if-no-files-found: error
+  activate:
+    needs: preview
+    environment: knownfaces-production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: {actions: read, contents: read, statuses: read, id-token: write}
+    env:
+      KF_GROUP: ${{ secrets.KF_GROUP }}
+      KF_SITE: ${{ secrets.KF_SITE }}
+      KF_LOCATION: ${{ secrets.KF_LOCATION }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      KF_PUBLISH_TARGETS: ${{ secrets.KF_PUBLISH_TARGETS }}
+      RESUME_DIGEST: ${{ needs.preview.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with: {name: reviewed-activation, path: '${{ runner.temp }}/activation'}
+      - run: python3 -m scripts.resume_activation approval
+      - run: bash scripts/install-bicep.sh
+      - id: home
+        name: Verify current home release and policy
+        run: python3 -m scripts.resume_activation home
+      - uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474
+        with:
+          client-id: ${{ secrets.KF_APPLY_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - env:
+          EXPECTED_CLIENT: ${{ secrets.KF_APPLY_CLIENT_ID }}
+        run: test "$(az account show --query user.name -o tsv)" = "$EXPECTED_CLIENT"
+      - id: open
+        name: Verify package and apply exact activation preview
+        env:
+          KF_OPERATOR_CHECK: ${{ steps.home.outputs.evidence }}
+        run: python3 -m scripts.resume_activation open
+      - name: Verify running fingerprint and anonymous denial
+        run: python3 -m scripts.resume_activation smoke
+      - name: Wait for authenticated and unauthorized access checks
+        run: python3 -m scripts.resume_activation access
+      - run: python3 -m scripts.resume_activation baseline
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: effective-baseline
+          path: ${{ runner.temp }}/activation/baseline.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Reclose ingress on failed or incomplete activation
+        if: always() && steps.open.outcome != 'skipped' && (failure() || cancelled())
+        run: python3 -m scripts.resume_activation close

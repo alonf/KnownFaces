@@ -1,0 +1,207 @@
+"""Resume only an owner-reviewed activation that stopped before opening the site."""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from scripts import production_release as release
+from scripts.azure_release import digest
+from scripts.release_identity_gate import github_api
+
+WORKFLOW = ".github/workflows/resume-activation.yml"
+
+
+def download(repo, run, name, directory):
+    if not re.fullmatch(r"[1-9][0-9]*", run):
+        raise SystemExit("Invalid run ID")
+    subprocess.run(
+        ["gh", "run", "download", run, "-R", repo, "-n", name, "-D", str(directory)],
+        check=True,
+    )
+
+
+def check_source(run, steps, prior, env, approvals):
+    expected = {
+        "Verify owner approval": "success",
+        "Validate apply identity": "success",
+        "Validate publisher identity": "success",
+        "Wait for workstation backup": "success",
+        "Block ingress": "success",
+        "Publish reviewed gateway": "success",
+        "Wait for verified home release": "success",
+        "Compare activation to the approved predicates": "failure",
+        "Open reviewed ingress": "skipped",
+    }
+    if (
+        run["path"] != ".github/workflows/production.yml"
+        or run["event"] != "workflow_dispatch"
+        or run["head_branch"] != "main"
+        or run["run_attempt"] != 1
+        or run["conclusion"] != "failure"
+        or run["head_sha"] != prior["blocked"]["commit"]
+        or str(run["id"]) != prior["run"]
+        or prior["attempt"] != "1"
+        or prior["blocked"]["state"] != "production-blocked"
+        or any(steps.get(k) != v for k, v in expected.items())
+    ):
+        raise SystemExit(
+            "Source release did not stop at activation after successful publication and home verification"
+        )
+    if not any(
+        r["state"] == "approved"
+        and str(r["user"]["id"]) == env["KF_OWNER_ID"]
+        and r.get("comment") == "approve " + digest(prior)
+        and any(e["name"] == "knownfaces-production" for e in r["environments"])
+        for r in approvals
+    ):
+        raise SystemExit("Missing owner approval for the prior release")
+
+
+def az_release(operation, installed, *args):
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.azure_release",
+            operation,
+            "--installed-release",
+            installed,
+            *map(str, args),
+        ],
+        check=True,
+    )
+
+
+def prepare(base, env):
+    release.verify_gate(env, github_api)
+    rid = env["PRIOR_RUN"]
+    repo = env["GITHUB_REPOSITORY"]
+    with tempfile.TemporaryDirectory() as tmp:
+        download(repo, rid, "reviewed-release", tmp)
+        prior = release.read(Path(tmp) / "release.json")
+    path = f"repos/{repo}/actions/runs/{rid}"
+    jobs = github_api(path + "/jobs")["jobs"]
+    (job,) = [j for j in jobs if j["name"] == "Deploy approved production release"]
+    check_source(
+        github_api(path),
+        {s["name"]: s["conclusion"] for s in job["steps"]},
+        prior,
+        env,
+        github_api(path + "/approvals"),
+    )
+    group, site = release.target(env)
+    target = (group + "/providers/Microsoft.Web/sites/" + site).lower()
+    if prior["target"] != target:
+        raise SystemExit("Installed release target differs from protected target")
+    installed = prior["blocked"]["commit"]
+    az_release(
+        "preview", installed, "--target", "production", "--record", base / "active.json"
+    )
+    active = release.read(base / "active.json")
+    release.check_activation(prior, active)
+    if digest(active) != env["EXPECTED_PLAN"]:
+        raise SystemExit("Azure preview differs from the workstation preview")
+    plan = dict(
+        run=env["GITHUB_RUN_ID"],
+        attempt=env["GITHUB_RUN_ATTEMPT"],
+        workflow_sha=env["GITHUB_SHA"],
+        prior_run=rid,
+        prior_digest=digest(prior),
+        target=target,
+        target_id_sha=digest(target),
+        active=active,
+    )
+    (base / "resume.json").write_text(json.dumps(plan))
+    seal = digest(plan)
+    release.output("digest", seal)
+    with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as f:
+        print(
+            f"## Activation of installed release `{installed}`\n\nTarget `{site}` · prior run {rid}\n\n"
+            f"Workflow `{plan['workflow_sha']}` · package `{active['package_sha']}`\n\n"
+            f"Reviewed activation what-if\n\n```json\n{json.dumps(active, indent=2)}\n```\n\n"
+            f"Owner approval comment: `approve {seal}`",
+            file=f,
+        )
+
+
+def check_plan(plan, env):
+    group, site = release.target(env)
+    target = (group + "/providers/Microsoft.Web/sites/" + site).lower()
+    if (
+        digest(plan) != env["RESUME_DIGEST"]
+        or plan["run"] != env["GITHUB_RUN_ID"]
+        or plan["attempt"] != env["GITHUB_RUN_ATTEMPT"]
+        or plan["attempt"] != "1"
+        or plan["workflow_sha"] != env["GITHUB_SHA"]
+        or plan["target"] != target
+        or plan["target_id_sha"] != digest(target)
+    ):
+        raise SystemExit("Activation review binding differs")
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument(
+        "operation",
+        choices=[
+            "prepare",
+            "approval",
+            "home",
+            "open",
+            "smoke",
+            "access",
+            "close",
+            "baseline",
+        ],
+    )
+    args = cli.parse_args()
+    env = os.environ
+    base = Path(env["RUNNER_TEMP"]) / "activation"
+    if args.operation == "prepare":
+        base.mkdir(exist_ok=True)
+        prepare(base, env)
+        return
+    plan = release.read(base / "resume.json")
+    check_plan(plan, env)
+    active = plan["active"]
+    if args.operation == "approval":
+        release.check_owner_review(digest(plan), env, github_api)
+    elif args.operation in {"home", "access"}:
+        release.wait_receipt(plan, args.operation, env, timeout=1200)
+    elif args.operation == "open":
+        release.check_owner_review(digest(plan), env, github_api)
+        path = base / "approved-active.json"
+        path.write_text(json.dumps(active))
+        az_release(
+            "activate-production",
+            active["commit"],
+            "--approved",
+            path,
+            "--digest",
+            digest(active),
+        )
+    elif args.operation == "smoke":
+        release.verify_edge(env["KF_SITE"], active["gateway_sha"])
+    elif args.operation == "close":
+        release.close_site(plan, env)
+    else:
+        (base / "baseline.json").write_text(
+            json.dumps(
+                dict(
+                    target=plan["target"],
+                    commit=active["commit"],
+                    prior_run=plan["prior_run"],
+                    workflow_sha=plan["workflow_sha"],
+                    settings_sha=active["active_settings_sha"],
+                )
+            )
+        )
+
+
+if __name__ == "__main__":
+    main()
