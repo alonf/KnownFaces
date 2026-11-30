@@ -1192,3 +1192,245 @@ def test_group_candidate_rejection_preserves_owner_label_and_other_faces(
                 "SELECT person FROM ring_sightings WHERE snapshot=?", (sid,)
             )
         } == {bob, alice}
+
+
+def test_first_analysis_reconciles_shifted_dismissal_only_with_its_face(flow):
+    from uuid import uuid4
+
+    invoke, _, store, _ = flow
+    seed = invoke("submit_photo", upload("two"))
+    names = ["Fixture A", "Fixture B"]
+    for item, name in zip(seed["people"], names):
+        common = dict(
+            snapshotId=seed["snapshotId"],
+            imageRevision=seed["imageRevision"],
+            personObservationId=item["personObservationId"],
+            ownerApproved=True,
+        )
+        invoke("label_person", dict(common, revision=0, ownerLabel=name))
+        assert "error" not in invoke(
+            "enroll_face", dict(common, revision=1, subjectOptedIn=True)
+        )
+
+    saved = invoke(
+        "submit_photo", upload("two") | dict(eventId="shifted-group", recognize=False)
+    )
+    sid = saved["snapshotId"]
+    common = dict(
+        snapshotId=sid, imageRevision=saved["imageRevision"], ownerApproved=True
+    )
+    first = invoke(
+        "label_person",
+        dict(common, box=[18, 24, 24, 32], revision=0, ownerLabel=names[0]),
+    )["people"][0]
+    target = first["personObservationId"]
+    neighbor = invoke(
+        "label_person",
+        dict(common, box=[170, 25, 24, 32], revision=0, ownerLabel=names[1]),
+    )["people"][1]
+    correction = dict(
+        common,
+        targetId=target,
+        action="dismiss",
+        revision=first["revision"],
+        requestId=str(uuid4()),
+    )
+    before = invoke("correct_photo_observation", correction)
+    with store.connection() as db:
+        ids = dict(db.execute("SELECT full_name,id FROM people"))
+
+    def sightings():
+        with store.connection() as db:
+            return {
+                r[0]
+                for r in db.execute(
+                    "SELECT person FROM ring_sightings WHERE snapshot=?", (sid,)
+                )
+            }
+
+    assert before["people"] == [neighbor] and sightings() == {ids[names[1]]}
+    analyzed = invoke("analyze_photo", {"snapshotId": sid})
+    (hidden,) = analyzed["dismissed"]
+    (other,) = analyzed["people"]
+    (face,) = analyzed["faces"]
+    assert hidden["targetId"] == target and hidden["revision"] > first["revision"]
+    assert (
+        other["personObservationId"]
+        == face["personObservationId"]
+        == neighbor["personObservationId"]
+    )
+    assert other["identity"] == neighbor["identity"] and sightings() == {ids[names[1]]}
+    assert (
+        invoke("correct_photo_observation", correction) == analyzed
+    )  # retry after analysis
+    restored = invoke(
+        "correct_photo_observation",
+        dict(
+            common,
+            targetId=target,
+            action="undo",
+            revision=hidden["revision"],
+            requestId=str(uuid4()),
+        ),
+    )
+    people = {p["personObservationId"]: p for p in restored["people"]}
+    faces = {f["personObservationId"]: f for f in restored["faces"]}
+    assert not restored["dismissed"] and set(people) == set(faces) == {
+        target,
+        neighbor["personObservationId"],
+    }
+    assert (
+        people[neighbor["personObservationId"]] == other
+        and faces[neighbor["personObservationId"]] == face
+    )
+    assert people[target]["ownerLabel"] == names[0] and faces[target]["box"] == [
+        20,
+        25,
+        24,
+        32,
+    ]
+    assert people[target]["canUndo"] and sightings() == set(ids.values())
+    unlabeled = invoke(
+        "correct_photo_observation",
+        dict(
+            common,
+            targetId=target,
+            action="undo",
+            revision=people[target]["revision"],
+            requestId=str(uuid4()),
+        ),
+    )
+    assert (
+        next(p for p in unlabeled["people"] if p["personObservationId"] == target)[
+            "ownerLabel"
+        ]
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "manual,detected",
+    [
+        ([[20, 20, 50, 100]], [[21, 20, 50, 100], [34, 20, 50, 100]]),
+        ([[20, 20, 50, 100], [34, 20, 50, 100]], [[21, 20, 50, 100]]),
+    ],
+)
+def test_first_analysis_keeps_ambiguous_detections_reviewable(
+    flow, monkeypatch, manual, detected
+):
+    from uuid import uuid4
+
+    invoke, _, _, _ = flow
+    monkeypatch.setattr(photo_store, "body_boxes", lambda _: detected)
+    saved = invoke("submit_photo", upload("back") | {"recognize": False})
+    common = dict(
+        snapshotId=saved["snapshotId"],
+        imageRevision=saved["imageRevision"],
+        ownerApproved=True,
+    )
+    for box in manual:
+        review = invoke(
+            "label_person", dict(common, box=box, revision=0, ownerLabel="Fixture")
+        )
+    item = review["people"][0]
+    invoke(
+        "correct_photo_observation",
+        dict(
+            common,
+            targetId=item["personObservationId"],
+            action="dismiss",
+            revision=item["revision"],
+            requestId=str(uuid4()),
+        ),
+    )
+    analyzed = invoke("analyze_photo", {"snapshotId": saved["snapshotId"]})
+    assert [h["targetId"] for h in analyzed["dismissed"]] == [
+        item["personObservationId"]
+    ]
+    new = [p for p in analyzed["people"] if p["source"] == "body"]
+    assert [p["box"] for p in new] == detected and analyzed["needsReview"]
+    assert all(p["ownerLabel"] is None and not p["canUndo"] for p in new)
+
+
+@pytest.mark.parametrize("section", ["recent", "needs-review"])
+@pytest.mark.parametrize("removed", ["expired", "revoked"])
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_review_cursor_survives_withdrawn_anchor(flow, section, removed):
+    from uuid import UUID, uuid4
+
+    invoke, _, store, path = flow
+    policy = RemotePolicy.load(path)
+    actor = photo_store.owner_id(policy)
+    photos = photo_store.PhotoStore(store.path, store.vision, policy)
+    data = photo("white")
+    now = datetime.now(UTC) - timedelta(minutes=2)
+    # Timestamp ties span the page boundary. The final group is strictly older.
+    positions = []
+    for i in range(32):
+        at = (now - timedelta(minutes=i // 20)).isoformat(timespec="microseconds")
+        receipt = photos.save(actor, "fixture", str(i), data, at)
+        positions.append((at, receipt["snapshotId"]))
+    ordered = [sid for at, sid in sorted(positions, reverse=True)]
+    anchor, expired, revoked, foreign, finished = ordered[11:16]
+    headers = {
+        "Authorization": "Bearer "
+        + invoke.token(
+            "knownfaces.photo.view", azp=str(policy.photo_review.browser_client_id)
+        )
+    }
+    url = "/v1/photo-review/pages/" + section
+    first = invoke.http.get(url, headers=headers).json()
+    assert [i["snapshotId"] for i in first["items"]] == ordered[:12]
+    cursor = first["next"]
+    assert cursor and cursor != anchor
+    photos.save(
+        actor, "fixture", "later", data, (now + timedelta(minutes=1)).isoformat()
+    )
+    with store.connection(write=True) as db:
+        db.execute("UPDATE ring_photos SET expires='2000' WHERE id=?", (expired,))
+        if removed == "expired":
+            db.execute("UPDATE ring_photos SET expires='2000' WHERE id=?", (anchor,))
+        db.execute("UPDATE ring_photos SET owner='other' WHERE id=?", (foreign,))
+        db.execute(
+            "UPDATE ring_photos SET status='no_person_detected' WHERE id=?", (finished,)
+        )
+    excluded = {expired, revoked, foreign}
+    if section == "needs-review":
+        excluded.add(finished)
+    revoked_ids = {UUID(revoked)}
+    if removed == "revoked":
+        revoked_ids.add(UUID(anchor))
+    policy = policy.model_copy(
+        update={
+            "photo_review": policy.photo_review.model_copy(
+                update={"revoked_snapshots": revoked_ids}
+            )
+        }
+    )
+    with TestClient(
+        build_remote(policy, store, invoke.verifier), base_url=policy.resource[:-4]
+    ) as http:
+        other = "recent" if section == "needs-review" else "needs-review"
+        assert (
+            http.get(
+                "/v1/photo-review/pages/" + other + "/" + cursor, headers=headers
+            ).status_code
+            == 422
+        )
+        tampered = cursor[:10] + ("A" if cursor[10] != "A" else "B") + cursor[11:]
+        assert http.get(url + "/" + tampered, headers=headers).status_code == 422
+        assert http.get(url + "/bogus", headers=headers).status_code == 404
+        assert http.get(url + "/" + cursor).status_code == 401
+        seen = [i["snapshotId"] for i in first["items"]]
+        for _ in range(2):
+            page = http.get(url + "/" + cursor, headers=headers).json()
+            seen.extend(i["snapshotId"] for i in page["items"])
+            cursor = page["next"]
+        assert cursor is None and seen == [
+            sid for sid in ordered if sid not in excluded
+        ]
+        assert len(seen) == len(set(seen))
+    other_policy = policy.model_copy(update={"authorized_user_oid": uuid4()})
+    other_store = photo_store.PhotoStore(store.path, store.vision, other_policy)
+    with pytest.raises(ValueError, match="Invalid review cursor"):
+        other_store.recent(photo_store.owner_id(other_policy), section, first["next"])

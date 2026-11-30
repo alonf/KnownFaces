@@ -355,6 +355,7 @@ async function showReviewHome(fetchOptions, local) {
   el("review-home").hidden = false;
   let section,
     cursor,
+    reloadRequired = false,
     loading = false;
   const urls = [];
   window.addEventListener(
@@ -379,6 +380,8 @@ async function showReviewHome(fetchOptions, local) {
       if (!more) {
         section = next;
         cursor = null;
+        reloadRequired = false;
+        el("review-empty").textContent = "";
         grid.replaceChildren();
         urls.splice(0).forEach((u) => URL.revokeObjectURL(u));
       }
@@ -394,6 +397,13 @@ async function showReviewHome(fetchOptions, local) {
       if (local && res.status === 401) {
         signed(false);
         throw Error("Sign in");
+      }
+      if (more && [400, 404, 422].includes(res.status)) {
+        cursor = null;
+        reloadRequired = true;
+        el("review-empty").textContent =
+          "This page link is no longer valid. Reload the photo list to continue.";
+        return;
       }
       if (!res.ok) throw Error("Photo list is unavailable for this account.");
       const collection = await res.json();
@@ -436,7 +446,8 @@ async function showReviewHome(fetchOptions, local) {
           : "No photos need review.";
     } finally {
       buttons.forEach((b) => (b.disabled = false));
-      loadMore.hidden = !cursor;
+      loadMore.hidden = !cursor && !reloadRequired;
+      loadMore.textContent = reloadRequired ? "Reload photos" : "Load more photos";
       loadMore.disabled = false;
       loading = false;
     }
@@ -444,7 +455,7 @@ async function showReviewHome(fetchOptions, local) {
   el("review-tabs")
     .querySelectorAll("button")
     .forEach((b) => (b.onclick = run(() => page(b.dataset.section))));
-  el("review-more").onclick = run(() => page(section, true));
+  el("review-more").onclick = run(() => page(section, Boolean(cursor)));
   await page("needs-review");
 }
 async function list(more = false) {

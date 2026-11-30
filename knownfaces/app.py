@@ -151,8 +151,8 @@ def create_app(directory=None, vision=None):
         return review_store(Path(path).read_bytes())
 
     @app.get("/v1/photo-review/pages/{section}")
-    @app.get("/v1/photo-review/pages/{section}/{cursor:uuid}")
-    def local_review_list(section: str, cursor: UUID | None = None):
+    @app.get("/v1/photo-review/pages/{section}/{cursor}")
+    def local_review_list(section: str, cursor: str | None = None):
         photos = current_review()
         return photos.recent(owner_id(photos.policy), section, cursor)
 

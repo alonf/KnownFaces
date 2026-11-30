@@ -75,6 +75,11 @@ The service SHALL preserve model evidence and project reversible owner correctio
 - **WHEN** an owner-confirmed label already exists and the underlying model candidate is rejected without an explicit replacement
 - **THEN** the label, its confirmed identity and every other observation remain intact
 
+#### Scenario: First analysis after a manual correction
+- **WHEN** a detection strongly overlaps a manual region and each has just one plausible counterpart
+- **THEN** the region keeps its observation ID, original box, label and reversible edits, including dismissal of its linked face
+- **AND** when several counterparts are plausible the new detections remain reviewable with independent IDs
+
 #### Scenario: Concurrent writes
 - **WHEN** a write is replayed or competes with another edit
 - **THEN** the same request ID changes the observation once and conflicting stale edits fail
@@ -89,3 +94,8 @@ The existing app SHALL present authorized, paginated Needs review and Recent pho
 #### Scenario: Unfinished analysis
 - **WHEN** analysis is pending or failed and every current observation has an owner-confirmed label
 - **THEN** the photo remains in Needs review until successful analysis resolves the outstanding review criteria
+
+#### Scenario: Continue after a photo is withdrawn
+- **WHEN** the owner loads another page of Recent or Needs review after the last photo on the preceding page expires or is revoked
+- **THEN** the collection continues in descending capture time and snapshot ID order and applies current access and retention rules to the returned photos
+- **AND** the service rejects an invalid cursor or one issued for another owner or collection, and the browser offers to reload the collection from the beginning

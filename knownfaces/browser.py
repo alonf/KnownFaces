@@ -11,13 +11,13 @@ from fastapi import Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from .photo_store import owner_id
+from .photo_store import CURSOR_PATH, owner_id
 from .store import Conflict, Missing
 
 STATIC = Path(__file__).parent / "static"
 UUID_PATH = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 ROUTE = re.compile(
-    rf"/photos(?:/(?:auth|config|{UUID_PATH}))?|/static/(?:app\.js|review-auth\.js|msal-browser\.min\.js|style\.css)|/v1/photo-review/(?:{UUID_PATH}(?:/preview)?|pages/(?:recent|needs-review)(?:/{UUID_PATH})?)"
+    rf"/photos(?:/(?:auth|config|{UUID_PATH}))?|/static/(?:app\.js|review-auth\.js|msal-browser\.min\.js|style\.css)|/v1/photo-review/(?:{UUID_PATH}(?:/preview)?|pages/(?:recent|needs-review)(?:/{CURSOR_PATH})?)"
 )
 SCOPE = "knownfaces.photo.view"
 LABEL_SCOPE = "knownfaces.label"
@@ -99,8 +99,8 @@ def register(app, policy, store, verifier, audit):
         return "label" in review.permissions and LABEL_SCOPE in principal.scopes
 
     @app.get("/v1/photo-review/pages/{section}")
-    @app.get("/v1/photo-review/pages/{section}/{cursor:uuid}")
-    async def photos(section: str, request: Request, cursor: UUID | None = None):
+    @app.get("/v1/photo-review/pages/{section}/{cursor}")
+    async def photos(section: str, request: Request, cursor: str | None = None):
         principal = await authorized(request)
         if isinstance(principal, Response):
             return principal
@@ -110,6 +110,8 @@ def register(app, policy, store, verifier, audit):
             )
         except Missing:
             return Response(status_code=404)
+        except ValueError:
+            return Response(status_code=422)
         await run_in_threadpool(audit, principal.actor, "browser_photos", "ok")
         return result
 
