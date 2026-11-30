@@ -72,7 +72,8 @@ def main():
                     "-F",
                     os.environ["KF_RELEASE_SSH_CONFIG"],
                     str(archive),
-                    "knownfaces-release:" + stage + "/home.tar.gz",
+                    str(Path(__file__).with_name("check_home_review.py")),
+                    "knownfaces-release:" + stage + "/",
                 ],
                 check=True,
             )
@@ -84,7 +85,9 @@ def main():
                 data=script,
             )
         finally:
-            guest(f"rm -f {stage}/home.tar.gz && rmdir {stage}")
+            guest(
+                f"rm -f {stage}/home.tar.gz {stage}/check_home_review.py && rmdir {stage}"
+            )
         print("Verified healthy home image", ref["image"], "at", sha)
 
 

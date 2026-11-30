@@ -342,6 +342,13 @@ def check_policy_mounts(policy_path):
             )
 
 
+def check_browser_ready():
+    guest(
+        "sudo -n docker exec -i knownfaces-home-mcp-1 python -",
+        data=Path(__file__).with_name("check_home_review.py").read_bytes(),
+    )
+
+
 def verify_routine(home, private, cfg, release):
     check_policy_mounts(private / "policy.json")
     check_production_policy(private / "policy.json", cfg)
@@ -491,6 +498,7 @@ def private_steps(bundle, seal, cpath, cfg, private, env, recover_from=None):
                     "Routine update changed the policy, gallery volume or installed revision"
                 )
             verify_routine(after, private, cfg, release)
+        check_browser_ready()
         blocked_site(cfg)
         fresh = evidence("production")
         post_receipt(

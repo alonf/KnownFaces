@@ -216,15 +216,24 @@ def main():
         "/check",
     )
     tag = "knownfaces-ci:local"
-    check(
-        "docker",
-        "build",
-        "--label",
-        "org.opencontainers.image.revision=" + revision,
-        "-t",
-        tag,
-        ".",
-    )
+    # Reproduce the guest installer's private extraction modes on the Linux
+    # runner. Use a separate context so local CI never chmods the checkout.
+    with tempfile.TemporaryDirectory() as tmp:
+        context = Path(tmp)
+        for name in Path("source-files.txt").read_text().splitlines():
+            dest = context / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(name, dest)
+        (context / "knownfaces/static").chmod(0o700)
+        check(
+            "docker",
+            "build",
+            "--label",
+            "org.opencontainers.image.revision=" + revision,
+            "-t",
+            tag,
+            str(context),
+        )
     check(
         "docker",
         "run",
@@ -236,6 +245,19 @@ def main():
         "-c",
         "import cv2,numpy as np; from knownfaces.vision import Vision; from knownfaces.remote import create_remote; "
         "assert not create_remote().routes; assert not Vision().inspect(cv2.imencode('.png',np.zeros((64,64,3),np.uint8))[1].tobytes())[1]",
+    )
+    check(
+        "docker",
+        "run",
+        "--rm",
+        "-i",
+        "--network",
+        "none",
+        tag,
+        "python",
+        "-",
+        "--image",
+        input=Path("scripts/check_home_review.py").read_bytes(),
     )
     if artifact:
         import hashlib
