@@ -64,6 +64,20 @@ def test_installed_writer_is_bound_to_owner_dispatch_and_successful_preview():
         == "./.github/workflows/installed-writer.yml"
     )
     assert "'activate-installed'" in workflow["jobs"]["release"]["if"]
+    required = {
+        "AZURE_TENANT_ID",
+        "AZURE_SUBSCRIPTION_ID",
+        "KF_GROUP",
+        "KF_SITE",
+        "KF_LOCATION",
+        "KF_PUBLISH_TARGETS",
+    }
+    assert workflow["jobs"]["activate-installed"]["secrets"] == {
+        name: "${{ secrets." + name + " }}" for name in required
+    }
+    assert writer[True]["workflow_call"]["secrets"] == {
+        name: {"required": True} for name in required
+    }
     job = writer["jobs"]["activate"]
     for condition in (
         "workflow_dispatch",
