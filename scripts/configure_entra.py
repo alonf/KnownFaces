@@ -11,6 +11,8 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from scripts.azure_release import digest
 from scripts.bootstrap_infra import azure, config
 
+MICROSOFT_GRAPH_APP_ID = "00000003-0000-0000-c000-000000000000"
+SIGNIN_SCOPES = {"openid", "profile"}
 PHOTO = "knownfaces.photo.view"
 WORKFLOW = {
     "knownfaces." + s for s in ("read", "intake", "recognize", "label", "enroll")
@@ -57,9 +59,14 @@ def resource_access(api_id, names):
     )
 
 
-def rows(graph, path, condition=None):
+def rows(graph, path, condition=None, *, select=None):
+    query = {}
     if condition:
-        path += "?" + urlencode({"$filter": condition})
+        query["$filter"] = condition
+    if select:
+        query["$select"] = select
+    if query:
+        path += "?" + urlencode(query)
     result = graph("GET", path)
     if result.get("@odata.nextLink"):
         raise SystemExit("Unexpected paginated identity or permission set")
@@ -72,7 +79,37 @@ def one(values):
     return next(iter(values), None)
 
 
-def load_state(graph, site, marker, production):
+def browser_api_grants(graph, consents, browser_sp, owner, require_signin):
+    """Validate Graph sign-in consent separately from KnownFaces API consent."""
+    graph_sp = one(
+        rows(
+            graph,
+            "servicePrincipals",
+            f"appId eq '{MICROSOFT_GRAPH_APP_ID}'",
+            select="id,appId,accountEnabled",
+        )
+    )
+    if (
+        not graph_sp
+        or graph_sp["appId"] != MICROSOFT_GRAPH_APP_ID
+        or graph_sp.get("accountEnabled") is not True
+    ):
+        raise SystemExit("Microsoft Graph principal unavailable")
+    signin = one([g for g in consents if g["resourceId"] == graph_sp["id"]])
+    if signin is None:
+        if require_signin:
+            raise SystemExit("Missing owner-specific browser sign-in consent")
+    elif (
+        signin["clientId"] != browser_sp["id"]
+        or signin["principalId"] != owner
+        or signin["consentType"] != "Principal"
+        or set(signin["scope"].split()) != SIGNIN_SCOPES
+    ):
+        raise SystemExit("Unexpected browser sign-in consent")
+    return [g for g in consents if g["resourceId"] != graph_sp["id"]]
+
+
+def load_state(graph, site, marker, production, owner, *, require_signin=False):
     state = {}
     for role in (
         ["api", "chatgpt", "photo-review"] if production else ["api", "chatgpt"]
@@ -102,6 +139,10 @@ def load_state(graph, site, marker, production):
                 if any(row.get("consentType") == "AllPrincipals" for row in consents):
                     raise SystemExit(
                         f"Tenant-wide consent found on the dedicated {role} client"
+                    )
+                if role == "photo-review" and (require_signin or consents):
+                    consents = browser_api_grants(
+                        graph, consents, sp, owner, require_signin
                     )
                 grant = one(consents)
                 if rows(graph, f"servicePrincipals/{sp['id']}/appRoleAssignments"):
@@ -345,9 +386,16 @@ def main():
         choices=["intake", "recognize", "label", "enroll"],
     )
     cli.add_argument("--production-review", action="store_true")
+    cli.add_argument(
+        "--require-browser-signin",
+        action="store_true",
+        help="Verify the installed browser owner has exactly openid and profile on Microsoft Graph",
+    )
     cli.add_argument("--home-policy", type=Path)
     cli.add_argument("--without-read", action="store_true")
     args = cli.parse_args()
+    if args.require_browser_signin and (not args.production_review or args.apply):
+        cli.error("Browser sign-in preflight requires a read-only production review")
     explicit = args.workflow_scopes is not None
     if args.without_read and not explicit:
         cli.error("--without-read requires explicit --workflow-scopes")
@@ -404,7 +452,14 @@ def main():
         from knownfaces.remote_policy import RemotePolicy
 
         installed = RemotePolicy.load(args.home_policy)
-    state = load_state(graph, site, marker, args.production_review)
+    state = load_state(
+        graph,
+        site,
+        marker,
+        args.production_review,
+        owner,
+        require_signin=args.require_browser_signin,
+    )
     diff = validate(
         state, tenant, origin, owner, requested, args.redirect, installed, explicit
     )
