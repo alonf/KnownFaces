@@ -1,6 +1,13 @@
 name: Activate installed KnownFaces package
 on:
   workflow_call:
+    secrets:
+      AZURE_TENANT_ID: {required: true}
+      AZURE_SUBSCRIPTION_ID: {required: true}
+      KF_GROUP: {required: true}
+      KF_SITE: {required: true}
+      KF_LOCATION: {required: true}
+      KF_PUBLISH_TARGETS: {required: true}
     inputs:
       plan_seal: {type: string, required: true}
 permissions: {}
