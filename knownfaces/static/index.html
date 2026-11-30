@@ -35,8 +35,18 @@
             <svg id="photo-overlay" aria-hidden="true"><rect id="photo-selection" width="0" height="0" /></svg>
           </div>
           <ol id="photo-people"></ol>
+          <button id="photo-label-signin" type="button" hidden>Sign in to enable labeling</button>
           <form id="photo-label" hidden>
             <button id="photo-draw" type="button" aria-pressed="false">Draw a person box</button>
+            <details id="photo-coordinates">
+              <summary>Enter box coordinates</summary>
+              <p id="photo-dimensions"></p>
+              <label>Left <input type="number" name="left" /></label>
+              <label>Top <input type="number" name="top" /></label>
+              <label>Width <input type="number" name="width" /></label>
+              <label>Height <input type="number" name="height" /></label>
+              <button type="button" id="photo-use-box">Select this box</button>
+            </details>
             <p id="photo-hint" role="status"></p>
             <label>Person label <input name="ownerLabel" dir="auto" maxlength="200" required disabled /></label>
             <button type="submit" disabled>Save label</button>

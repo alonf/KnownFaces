@@ -38,6 +38,9 @@ async function openRemotePhoto() {
       access = (await auth.acquireTokenSilent({scopes:[scope,labelScope], account})).accessToken;
     } catch (error) {
       if (!(error instanceof msal.InteractionRequiredAuthError)) throw error;
+      const signin = el("photo-label-signin");
+      signin.hidden = false;
+      signin.onclick = () => auth.acquireTokenRedirect({scopes:[scope,labelScope], account, state:path});
     }
   }
   const options = {headers:{Authorization:"Bearer "+access},cache:"no-store",redirect:"error",credentials:"omit"};
@@ -54,8 +57,9 @@ async function openRemotePhoto() {
   }
   async function saveLabel(selection) {
     const token = await auth.acquireTokenSilent({scopes:[scope,labelScope], account});
+    options.headers.Authorization = "Bearer " + token.accessToken;
     const response = await fetch(url+"/label", {...options,method:"POST",
-      headers:{"Content-Type":"application/json",Authorization:"Bearer "+token.accessToken},
+      headers:{...options.headers,"Content-Type":"application/json"},
       body:JSON.stringify(selection)});
     if (response.status === 409) throw Error("The selection changed. Reload the photo before editing.");
     if (response.status === 403) throw Error("This account does not have permission to label the photo.");
