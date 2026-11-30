@@ -20,7 +20,7 @@ function headersFor(message, allowed) {
 
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const reviewCursor = 'v1_[A-Za-z0-9_-]{107}';
-const browserPath = new RegExp('^(?:/photos(?:/(?:auth|config|'+uuid+'))?|/static/(?:app\\.js|review-auth\\.js|msal-browser\\.min\\.js|style\\.css)|/v1/photo-review/(?:'+uuid+'(?:/preview)?|pages/(?:recent|needs-review)(?:/'+reviewCursor+')?))$');
+const browserPath = new RegExp('^(?:/photos(?:/(?:auth|config|'+uuid+'))?|/static/(?:app\\.js|review-auth\\.js|msal-browser\\.min\\.js|style\\.css)|/v1/photo-review/(?:'+uuid+'(?:/preview)?|pages/(?:recent|needs-review)(?:/(?:'+uuid+'|'+reviewCursor+'))?))$');
 const labelPath = new RegExp('^/v1/photo-review/'+uuid+'/(?:label|correct)$');
 function gateway(host, active, connect = http.request, reviewEnabled = false) {
   return http.createServer((req, res) => {
@@ -43,6 +43,9 @@ function gateway(host, active, connect = http.request, reviewEnabled = false) {
       for (const key of labelWrite ? ['authorization','content-type','origin'] : ['authorization']) {
         if (req.headers[key]) forwarded[key] = req.headers[key];
       }
+    }
+    if (browser && req.url.startsWith('/v1/photo-review/pages/')) {
+      forwarded['x-knownfaces-cursor-format'] = 'v1';
     }
     const upstream = connect({
       hostname: 'knownfaces-mcp.invalid', port: 8094, method: req.method, path: req.url,

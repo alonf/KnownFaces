@@ -17,7 +17,7 @@ from .store import Conflict, Missing
 STATIC = Path(__file__).parent / "static"
 UUID_PATH = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 ROUTE = re.compile(
-    rf"/photos(?:/(?:auth|config|{UUID_PATH}))?|/static/(?:app\.js|review-auth\.js|msal-browser\.min\.js|style\.css)|/v1/photo-review/(?:{UUID_PATH}(?:/preview)?|pages/(?:recent|needs-review)(?:/{CURSOR_PATH})?)"
+    rf"/photos(?:/(?:auth|config|{UUID_PATH}))?|/static/(?:app\.js|review-auth\.js|msal-browser\.min\.js|style\.css)|/v1/photo-review/(?:{UUID_PATH}(?:/preview)?|pages/(?:recent|needs-review)(?:/(?:{UUID_PATH}|{CURSOR_PATH}))?)"
 )
 SCOPE = "knownfaces.photo.view"
 LABEL_SCOPE = "knownfaces.label"
@@ -106,7 +106,11 @@ def register(app, policy, store, verifier, audit):
             return principal
         try:
             result = await run_in_threadpool(
-                store.recent, owner_id(policy), section, cursor
+                store.recent,
+                owner_id(policy),
+                section,
+                cursor,
+                uuid_paths=request.headers.get("x-knownfaces-cursor-format") != "v1",
             )
         except Missing:
             return Response(status_code=404)

@@ -58,3 +58,11 @@ Open the app URL from `knownfaces_app` for the owner's Needs review and Recent c
 The release adds two home SQLite tables and indexes for correction lookup and review pagination. On first access it reconciles prior photo sightings from saved observations. Back up the gallery before an approved future rollout. Older service versions do not apply the decision journal. If rollback is necessary after live corrections, keep remote review closed until the journal-aware service and its sighting index are verified. Browser viewing still requires the dedicated view scope, and correcting also requires the owner's label scope. The gateway permits only the exact owner page-list reads and per-snapshot correction POST in addition to the existing review routes.
 
 The PR workflow publishes the desktop, mobile and home screenshots and the actual MCP input schemas in the `synthetic-photo-review` artifact. The rendered test substitutes the external Entra client and uses signed fixture tokens against the real application routes.
+
+### Releasing the photo pagination change
+
+Use the reviewed **exceptional release** for the cursor route and home SQLite changes. Select the reviewed release on protected main and follow the existing backup, blocked-ingress publication, home verification and activation steps. [Single-operator release runbook](single-operator-release.md)
+
+The gateway from `de2ab93` accepts UUIDs in collection GET paths. The updated gateway accepts both path formats and advertises signed-cursor support to the home service. With an older gateway, the updated home service returns a UUID handle for the same signed position. Handles live in the home database for 24 hours from last issuance and work across service restarts. Each lookup checks the owner, collection and current access to returned photos. With both components updated, new pages return signed cursors directly.
+
+During rollback, a page already open can hold a cursor from the previous pairing. If it is rejected, reload the collection once to get a cursor for the running pair. As a smoke check, load the second page of both **Recent** and **Needs review**. The old home service retains its original requirement that a legacy anchor still be accessible.

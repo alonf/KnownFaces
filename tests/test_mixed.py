@@ -1,12 +1,13 @@
 """Send a synthetic photo review through a real gateway to the selected home implementation."""
 
 import http.client
+import json
 import os
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from test_ring import flow, resource, signing_key, upload  # noqa: F401
@@ -20,17 +21,17 @@ edge.listen(0,'127.0.0.1',()=>console.log(edge.address().port));
 """
 
 
-@pytest.mark.parametrize("flow", ["internet"], indirect=True)
-def test_mixed_review(flow):  # noqa: F811
-    invoke, _, _, policy = flow
-    saved = invoke("submit_photo", upload("face"))
-    sid = saved["snapshotId"]
-    import json
+@pytest.fixture
+def edge_get(flow):  # noqa: F811 (shared pytest fixture)
+    invoke, _, _, _ = flow
+    expected_home = os.environ.get("KF_TEST_HOME")
+    if expected_home:
+        from knownfaces import photo_store
 
-    client = json.loads(policy.read_bytes())["photo_review"]["browser_client_id"]
-    scope = "knownfaces.photo.view"
-    owner = invoke.token(scope, azp=client)
-    other = invoke.token(scope, azp=client, oid=str(uuid4()))
+        assert (
+            Path(photo_store.__file__).resolve().parent.parent
+            == Path(expected_home).resolve()
+        )
 
     class Backend(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -64,26 +65,93 @@ def test_mixed_review(flow):  # noqa: F811
         )
         try:
             port = int(proc.stdout.readline())
-            for suffix in ("", "/preview"):
-                for token, status in ((None, 401), (other, 401), (owner, 200)):
-                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
-                    try:
-                        headers = {"Host": "agent.example.invalid"}
-                        if token:
-                            headers["Authorization"] = "Bearer " + token
-                        conn.request(
-                            "GET", "/v1/photo-review/" + sid + suffix, headers=headers
-                        )
-                        result = conn.getresponse()
-                        assert result.status == status
-                        if status == 200 and not suffix:
-                            assert (
-                                json.loads(result.read())["people"] == saved["people"]
-                            )
-                    finally:
-                        conn.close()
+
+            def get(path, token=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+                try:
+                    headers = {"Host": "agent.example.invalid"}
+                    if token:
+                        headers["Authorization"] = "Bearer " + token
+                    conn.request("GET", path, headers=headers)
+                    result = conn.getresponse()
+                    return result.status, result.read()
+                finally:
+                    conn.close()
+
+            yield get
         finally:
             proc.terminate()
             proc.wait(timeout=10)
             backend.shutdown()
             thread.join()
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_mixed_review(flow, edge_get):  # noqa: F811
+    invoke, _, _, policy = flow
+    saved = invoke("submit_photo", upload("face"))
+    client = json.loads(policy.read_bytes())["photo_review"]["browser_client_id"]
+    owner = invoke.token("knownfaces.photo.view", azp=client)
+    other = invoke.token("knownfaces.photo.view", azp=client, oid=str(uuid4()))
+    for suffix in ("", "/preview"):
+        path = "/v1/photo-review/" + saved["snapshotId"] + suffix
+        for token, expected in ((None, 401), (other, 401), (owner, 200)):
+            status, body = edge_get(path, token)
+            assert status == expected
+            if status == 200 and not suffix:
+                assert json.loads(body)["people"] == saved["people"]
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_mixed_pagination(flow, edge_get):  # noqa: F811
+    invoke, _, store, policy = flow
+    client = json.loads(policy.read_bytes())["photo_review"]["browser_client_id"]
+    owner = invoke.token("knownfaces.photo.view", azp=client)
+    other = invoke.token("knownfaces.photo.view", azp=client, oid=str(uuid4()))
+    ids = [
+        invoke("submit_photo", upload(str(i)) | {"recognize": False})["snapshotId"]
+        for i in range(17)
+    ]
+    # All captures tie, so the last sort key is decisive. Keep one analyzed
+    # photo in Recent only and expire a different photo between the two reads.
+    ids.sort(reverse=True)
+    with store.connection(write=True) as db:
+        db.execute(
+            "UPDATE ring_photos SET status='no_person_detected' WHERE id=?", (ids[0],)
+        )
+    wire = os.environ.get("KF_TEST_CURSOR_WIRE", "signed")
+    for section in ("recent", "needs-review"):
+        path = "/v1/photo-review/pages/" + section
+        expected = ids if section == "recent" else ids[1:]
+        status, body = edge_get(path, owner)
+        assert status == 200
+        page = json.loads(body)
+        cursor = page["next"]
+        assert [item["snapshotId"] for item in page["items"]] == expected[:12]
+        if wire == "signed":
+            assert cursor.startswith("v1_")
+        elif wire == "legacy-anchor":
+            assert cursor == expected[11]
+        else:
+            assert (
+                wire == "signed-handle"
+                and str(UUID(cursor)) == cursor
+                and cursor not in ids
+            )
+        continuation = path + "/" + cursor
+        assert edge_get(continuation)[0] == 401
+        assert edge_get(continuation, other)[0] == 401
+        with store.connection(write=True) as db:
+            expiry = db.execute(
+                "SELECT expires FROM ring_photos WHERE id=?", (ids[-1],)
+            ).fetchone()[0]
+            db.execute("UPDATE ring_photos SET expires='2000' WHERE id=?", (ids[-1],))
+        status, body = edge_get(continuation, owner)
+        assert status == 200
+        second = json.loads(body)
+        assert second["next"] is None
+        assert [p["snapshotId"] for p in page["items"] + second["items"]] == expected[
+            :-1
+        ]
+        with store.connection(write=True) as db:
+            db.execute("UPDATE ring_photos SET expires=? WHERE id=?", (expiry, ids[-1]))

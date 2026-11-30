@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS photo_edits (
 CREATE INDEX IF NOT EXISTS photo_edits_target ON photo_edits(snapshot,target);
 CREATE INDEX IF NOT EXISTS photo_review_recent ON ring_photos(owner,captured DESC,id DESC);
 CREATE TABLE IF NOT EXISTS photo_cursor_key (singleton INTEGER PRIMARY KEY CHECK(singleton=1), key BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS photo_page_handles (
+ handle TEXT PRIMARY KEY, cursor TEXT NOT NULL UNIQUE, expires TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS photo_migrations (name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS ring_alerts (
  owner TEXT NOT NULL, location TEXT NOT NULL, camera TEXT NOT NULL, event TEXT NOT NULL, at TEXT NOT NULL,
@@ -378,6 +380,13 @@ async def retention_loop(store):
                 return
             db.execute("PRAGMA secure_delete=ON")
             db.execute("DELETE FROM ring_photos WHERE expires<=?", (timestamp(),))
+            # Older galleries may start retention before the review store is opened.
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='photo_page_handles'"
+            ).fetchone():
+                db.execute(
+                    "DELETE FROM photo_page_handles WHERE expires<=?", (timestamp(),)
+                )
             db.execute("DELETE FROM ring_deleted WHERE expires<=?", (timestamp(),))
             db.execute(
                 "DELETE FROM ring_alerts WHERE at<?",
@@ -496,19 +505,31 @@ class PhotoStore(Store):
         self.sync_sightings(db, record)
         return record
 
-    def recent(self, actor, section, cursor=None, limit=12):
+    def recent(self, actor, section, cursor=None, limit=12, *, uuid_paths=False):
         if (
             actor != owner_id(self.policy)
             or section not in ("recent", "needs-review")
             or not 1 <= limit <= 24
         ):
             raise ValueError("Invalid review page")
-        with self.connection() as db:
-            db.execute("BEGIN")
-            args = [actor, timestamp()]
+        # A UUID-only edge needs a persistent handle for a signed continuation.
+        # Reserve the writer up front only for that mixed-version response.
+        with self.connection(write=uuid_paths) as db:
+            if not uuid_paths:
+                db.execute("BEGIN")
+            now = timestamp()
+            args = [actor, now]
             clause = ""
             if cursor is not None:
                 clause = " AND (captured,id)<(?,?)"
+                if len(cursor) == 36:
+                    handle = db.execute(
+                        "SELECT cursor FROM photo_page_handles WHERE handle=? AND expires>?",
+                        (cursor, now),
+                    ).fetchone()
+                    if handle is None:
+                        raise ValueError("Invalid review cursor")
+                    cursor = handle["cursor"]
                 args.extend(page_position(self.cursor_key, actor, section, cursor))
             rows = db.execute(
                 "SELECT "
@@ -526,10 +547,18 @@ class PhotoStore(Store):
                 if section == "needs-review" and not record["needsReview"]:
                     continue
                 if len(items) == limit:
-                    return dict(
-                        items=items,
-                        next=page_cursor(self.cursor_key, actor, section, items[-1]),
-                    )
+                    token = page_cursor(self.cursor_key, actor, section, items[-1])
+                    if uuid_paths:
+                        expires = (datetime.now(UTC) + timedelta(days=1)).isoformat(
+                            timespec="microseconds"
+                        )
+                        token = db.execute(
+                            """INSERT INTO photo_page_handles VALUES(?,?,?)
+                            ON CONFLICT(cursor) DO UPDATE SET expires=excluded.expires
+                            RETURNING handle""",
+                            (uid(), token, expires),
+                        ).fetchone()[0]
+                    return dict(items=items, next=token)
                 items.append(
                     {
                         k: record[k]

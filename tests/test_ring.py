@@ -1354,8 +1354,9 @@ def test_first_analysis_keeps_ambiguous_detections_reviewable(
 
 @pytest.mark.parametrize("section", ["recent", "needs-review"])
 @pytest.mark.parametrize("removed", ["expired", "revoked"])
+@pytest.mark.parametrize("uuid_paths", [False, True], ids=["signed-path", "uuid-path"])
 @pytest.mark.parametrize("flow", ["internet"], indirect=True)
-def test_review_cursor_survives_withdrawn_anchor(flow, section, removed):
+def test_review_cursor_survives_withdrawn_anchor(flow, section, removed, uuid_paths):
     from uuid import UUID, uuid4
 
     invoke, _, store, path = flow
@@ -1379,10 +1380,16 @@ def test_review_cursor_survives_withdrawn_anchor(flow, section, removed):
         )
     }
     url = "/v1/photo-review/pages/" + section
+    if not uuid_paths:
+        headers["x-knownfaces-cursor-format"] = "v1"
     first = invoke.http.get(url, headers=headers).json()
     assert [i["snapshotId"] for i in first["items"]] == ordered[:12]
     cursor = first["next"]
-    assert cursor and cursor != anchor
+    assert cursor != anchor
+    if uuid_paths:
+        assert str(UUID(cursor)) == cursor
+    else:
+        assert cursor.startswith("v1_")
     photos.save(
         actor, "fixture", "later", data, (now + timedelta(minutes=1)).isoformat()
     )
@@ -1417,7 +1424,7 @@ def test_review_cursor_survives_withdrawn_anchor(flow, section, removed):
             ).status_code
             == 422
         )
-        tampered = cursor[:10] + ("A" if cursor[10] != "A" else "B") + cursor[11:]
+        tampered = cursor[:-1] + ("a" if cursor[-1] != "a" else "b")
         assert http.get(url + "/" + tampered, headers=headers).status_code == 422
         assert http.get(url + "/bogus", headers=headers).status_code == 404
         assert http.get(url + "/" + cursor).status_code == 401
@@ -1434,3 +1441,19 @@ def test_review_cursor_survives_withdrawn_anchor(flow, section, removed):
     other_store = photo_store.PhotoStore(store.path, store.vision, other_policy)
     with pytest.raises(ValueError, match="Invalid review cursor"):
         other_store.recent(photo_store.owner_id(other_policy), section, first["next"])
+
+    if uuid_paths:
+        # A client can carry its old handle across a gateway upgrade, but not
+        # past expiry, and a raw snapshot UUID never substitutes for a handle.
+        headers["x-knownfaces-cursor-format"] = "v1"
+        resumed = invoke.http.get(url + "/" + first["next"], headers=headers)
+        assert resumed.status_code == 200 and resumed.json()["next"].startswith("v1_")
+        with store.connection(write=True) as db:
+            db.execute(
+                "UPDATE photo_page_handles SET expires='2000' WHERE handle=?",
+                (first["next"],),
+            )
+        for invalid in [first["next"], ordered[0]]:
+            assert (
+                invoke.http.get(url + "/" + invalid, headers=headers).status_code == 422
+            )
