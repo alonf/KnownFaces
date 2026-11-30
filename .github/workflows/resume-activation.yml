@@ -12,7 +12,7 @@ on:
         description: Fresh sanitized operator-check JSON for the installed revision
         required: true
       reclosed_run:
-        description: Previous approved activation that opened then reclosed this same site after a failed smoke test
+        description: Previous approved activation that opened then reclosed this same site after a failed smoke test or an unanswered access check
         required: false
 permissions: {}
 concurrency:
@@ -26,7 +26,7 @@ jobs:
     if: vars.KF_SINGLE_OPERATOR == 'enabled' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' && github.actor_id == vars.KF_RELEASE_OWNER_ID
     environment: knownfaces-preview
     runs-on: ubuntu-24.04
-    permissions: {actions: read, contents: read, id-token: write}
+    permissions: {actions: read, contents: read, statuses: read, id-token: write}
     env:
       KF_GROUP: ${{ secrets.KF_GROUP }}
       KF_SITE: ${{ secrets.KF_SITE }}

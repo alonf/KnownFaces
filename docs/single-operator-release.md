@@ -74,7 +74,9 @@ Use `gateway-before.json` for the [reviewed gateway and grant rollback](producti
 
 ### Resume a migration that stopped at the activation preview
 
-**If a previous activation opened ingress and then reclosed it after a failed public smoke check**, keep the original production run in `$prior`. Add `--reclosed-run <failed-activation-run-id>` to the workstation **preview** command below. The dispatch inputs it produces bind the recovery to that run’s approved plan and successful closure. Use the new run and approval digest for the home and access commands.
+**If a previous activation opened ingress and then reclosed it after a failed public smoke check, or after its access check timed out with no workstation result**, keep the original production run in `$prior`. Add `--reclosed-run <failed-activation-run-id>` to the workstation **preview** command below. The dispatch inputs it produces bind the recovery to that run’s approved plan and successful closure. Use the new run and approval digest for the home and access commands.
+
+Use the most recent reclosed activation of this release. Recovery from an access timeout requires the timeout message in that job’s access step and an available commit-status history with no access receipt for that run. If either check fails, keep ingress blocked and investigate. Have the synthetic snapshot and both test accounts ready when you approve. The 20-minute access window starts after the public smoke check passes.
 
 In this state public access is Disabled, the web default is Allow, SCM is Deny and the production settings digest must match the previously approved active settings. Azure what-if can display generated .NET/MySQL defaults, a synthesized access rule, and redacted-before app settings. Both previews compare these with the expected configuration. After a fresh home check, package verification and what-if comparison, the workflow sends one PATCH to the pinned site to set `properties.publicNetworkAccess` to `Enabled`. It leaves the package, web configuration, home and directory intact.
 

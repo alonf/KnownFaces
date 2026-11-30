@@ -62,6 +62,54 @@ def check_source(run, steps, prior, env, approvals):
         raise SystemExit("Missing owner approval for the prior release")
 
 
+RECLOSED_AFTER_SMOKE = {
+    "Verify current home release and policy": "success",
+    "Verify package and apply exact activation preview": "success",
+    "Verify running fingerprint and anonymous denial": "failure",
+    "Wait for authenticated and unauthorized access checks": "skipped",
+    "Reclose ingress on failed or incomplete activation": "success",
+}
+RECLOSED_AFTER_UNANSWERED_ACCESS = {
+    **RECLOSED_AFTER_SMOKE,
+    "Verify running fingerprint and anonymous denial": "success",
+    "Wait for authenticated and unauthorized access checks": "failure",
+}
+
+
+def reclosed_after_failed_check(repo, run, opened, steps, job_id):
+    """True when the activation reclosed after a failed smoke check, or after an
+    access wait that ended with no workstation receipt at all (a timeout).
+
+    An access receipt of any state means the workstation reported a result; a
+    failed or conflicting access check is not a recoverable closure.
+    """
+    if all(steps.get(k) == v for k, v in RECLOSED_AFTER_SMOKE.items()):
+        return True
+    if any(steps.get(k) != v for k, v in RECLOSED_AFTER_UNANSWERED_ACCESS.items()):
+        return False
+    log = subprocess.check_output(
+        ["gh", "run", "view", "--repo", repo, "--job", str(job_id), "--log-failed"]
+    )
+    if not re.search(
+        rb"(?m)^activate\tWait for authenticated and unauthorized access checks\t"
+        rb"[0-9T:.\-]+Z Timed out waiting for the trusted workstation\r?$",
+        log,
+    ):
+        return False
+    context = release.receipt_context(opened, "access")
+    path = f"repos/{repo}/commits/{run['head_sha']}/statuses?per_page=100"
+    page = 1
+    while True:
+        statuses = github_api(f"{path}&page={page}")
+        if not isinstance(statuses, list):
+            raise SystemExit("Unable to verify the activation's access receipt history")
+        if any(r["context"] == context for r in statuses):
+            return False
+        if len(statuses) < 100:
+            return True
+        page += 1
+
+
 def reclosure_record(repo, rid, prior, owner):
     if not rid:
         return None
@@ -72,13 +120,6 @@ def reclosure_record(repo, rid, prior, owner):
     run = github_api(path)
     (job,) = [j for j in github_api(path + "/jobs")["jobs"] if j["name"] == "activate"]
     steps = {s["name"]: s["conclusion"] for s in job["steps"]}
-    expected = {
-        "Verify current home release and policy": "success",
-        "Verify package and apply exact activation preview": "success",
-        "Verify running fingerprint and anonymous denial": "failure",
-        "Wait for authenticated and unauthorized access checks": "skipped",
-        "Reclose ingress on failed or incomplete activation": "success",
-    }
     if (
         run["path"] != WORKFLOW
         or run["event"] != "workflow_dispatch"
@@ -91,10 +132,10 @@ def reclosure_record(repo, rid, prior, owner):
         or opened["prior_run"] != prior["run"]
         or opened["prior_digest"] != digest(prior)
         or opened["target"] != prior["target"]
-        or any(steps.get(k) != v for k, v in expected.items())
+        or not reclosed_after_failed_check(repo, run, opened, steps, job["id"])
     ):
         raise SystemExit(
-            "Expected verified open, failed smoke and successful reclosure of this release"
+            "Expected verified open, a failed smoke or unanswered access check, and successful reclosure of this release"
         )
     seal = digest(opened)
     if not any(

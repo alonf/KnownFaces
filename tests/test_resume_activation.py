@@ -433,12 +433,39 @@ def test_reclosure_requires_prior_approved_run_and_successful_emergency_close(
         environments=[dict(name="knownfaces-production")],
     )
 
+    statuses = []
+    timeout = b"activate\tWait for authenticated and unauthorized access checks\t2026-11-30T08:43:13.6275021Z Timed out waiting for the trusted workstation\n"
+    log = timeout
+
+    def job_log(args):
+        assert args == [
+            "gh",
+            "run",
+            "view",
+            "--repo",
+            "owner/repo",
+            "--job",
+            "77",
+            "--log-failed",
+        ]
+        return log
+
+    monkeypatch.setattr(resume.subprocess, "check_output", job_log)
+
     def api(path):
+        if "/statuses" in path:
+            base = (
+                "repos/owner/repo/commits/" + "b" * 40 + "/statuses?per_page=100&page="
+            )
+            assert path.startswith(base)
+            start = (int(path.removeprefix(base)) - 1) * 100
+            return statuses[start : start + 100]
         if path.endswith("/jobs"):
             return {
                 "jobs": [
                     dict(
                         name="activate",
+                        id=77,
                         steps=[dict(name=k, conclusion=v) for k, v in steps.items()],
                     )
                 ]
@@ -465,6 +492,41 @@ def test_reclosure_requires_prior_approved_run_and_successful_emergency_close(
     with pytest.raises(SystemExit, match="approval"):
         check()
     approval["comment"] = "approve " + digest(opened)
+    steps["Reclose ingress on failed or incomplete activation"] = "failure"
+    with pytest.raises(SystemExit, match="reclosure"):
+        check()
+
+    # An access check that timed out with no workstation result is a recoverable closure.
+    steps["Reclose ingress on failed or incomplete activation"] = "success"
+    steps["Verify running fingerprint and anonymous denial"] = "success"
+    steps["Wait for authenticated and unauthorized access checks"] = "failure"
+    assert check()["settings_sha"] == "c" * 64
+    for log in (
+        b"",
+        timeout.replace(b"Timed out", b"API error"),
+        timeout.replace(b"Wait for authenticated", b"Other step"),
+    ):
+        with pytest.raises(SystemExit, match="reclosure"):
+            check()
+    log = timeout
+    # Any access receipt, success or failure, means the workstation answered: not recoverable.
+    context = resume.release.receipt_context(opened, "access")
+    for state in ("failure", "success"):
+        statuses[:] = [dict(context=context, state=state)]
+        with pytest.raises(SystemExit, match="unanswered access check"):
+            check()
+    statuses[:] = [dict(context="other")] * 100 + [
+        dict(context=context, state="failure")
+    ]
+    with pytest.raises(SystemExit, match="reclosure"):
+        check()
+    statuses[:] = [dict(context=context.replace("/access/", "/home/"), state="success")]
+    assert check()["settings_sha"] == "c" * 64
+    # The access wait still needs the fingerprint check to have passed and the reclose to succeed.
+    steps["Verify running fingerprint and anonymous denial"] = "failure"
+    with pytest.raises(SystemExit, match="reclosure"):
+        check()
+    steps["Verify running fingerprint and anonymous denial"] = "success"
     steps["Reclose ingress on failed or incomplete activation"] = "failure"
     with pytest.raises(SystemExit, match="reclosure"):
         check()
