@@ -326,9 +326,18 @@ def verify_edge(site, gateway_sha, *, attempts=10, readiness_seconds=0):
                 conn.request(method, path)
                 response = conn.getresponse()
                 fingerprint = response.getheader("X-KnownFaces-Gateway-SHA256")
+                # Only record presence. App Service puts the requesting IP in this header.
+                azure_denial = response.status == 403 and bool(
+                    response.getheader("x-ms-forbidden-ip")
+                )
                 elapsed = time.monotonic() - started
                 print(
-                    f"{method} {path} attempt={attempt} elapsed={elapsed:.1f}s status={response.status} fingerprint={'present' if fingerprint is not None else 'absent'}",
+                    f"{method} {path} attempt={attempt} elapsed={elapsed:.1f}s status={response.status} fingerprint={'present' if fingerprint is not None else 'absent'}"
+                    + (
+                        f" azure_ingress_denial={azure_denial}"
+                        if response.status == 403
+                        else ""
+                    ),
                     flush=True,
                 )
                 if fingerprint is not None and fingerprint != gateway_sha:
@@ -351,10 +360,12 @@ def verify_edge(site, gateway_sha, *, attempts=10, readiness_seconds=0):
                     if discovery and time.monotonic() - started >= readiness_seconds:
                         raise SystemExit("Discovery readiness deadline expired")
                     break
-                startup_404 = (
-                    discovery and response.status == 404 and fingerprint is None
+                waiting_for_gateway = (
+                    discovery
+                    and fingerprint is None
+                    and (response.status == 404 or azure_denial)
                 )
-                if not startup_404 and response.status not in (502, 503, 504):
+                if not waiting_for_gateway and response.status not in (502, 503, 504):
                     raise SystemExit(
                         f"Unexpected status {response.status} for {method} {path}"
                     )
