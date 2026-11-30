@@ -31,6 +31,8 @@ python -m scripts.installed_operator --config "$d/operator.json" --connection C:
 
 This command dispatches **Release KnownFaces → activate-installed** as the configured owner. It checks the guest containers over pinned SSH, effective policy, gallery volume, Azure settings and live Entra consent and reports the result to that run automatically. Add `--run <id>` to attach to an activation already dispatched in Actions. The workstation only reads production. The hosted preview verifies protected main CI, the historical release and latest closure, immutable target and package, and a fresh Azure what-if. The writer verifies the blob and Relay, repeats the what-if, opens ingress and probes the running fingerprint, OAuth discovery, MCP challenge, signed-out metadata and preview, admin and original media. If the open or smoke step fails the workflow closes ingress and verifies the closed state.
 
+Installed activation requires two owner-specific browser consents on their respective resources: exactly \`openid profile\` on Microsoft Graph and \`knownfaces.photo.view\` on KnownFaces. Tenant-wide consent fails this check.
+
 For an Entra preflight failure, inspect both dedicated clients for an additional consent, including tenant-wide consent or consent for another resource. Preserve live grants until the operator authorizes the specific correction. After reconciliation dispatch again. Diagnose security failures before retrying. Keep the existing gallery, package, synthetic snapshot and recovery records.
 
 ### One-time activation identity binding

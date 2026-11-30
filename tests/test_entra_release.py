@@ -62,6 +62,9 @@ def graph_cli(tmp_path, monkeypatch):
         dict(appId=a["appId"], id=uid(20 + i), accountEnabled=True)
         for i, a in enumerate(apps)
     ]
+    principals.append(
+        dict(appId=entra.MICROSOFT_GRAPH_APP_ID, id=uid(90), accountEnabled=True)
+    )
     grants = []
     methods = []
 
@@ -269,3 +272,55 @@ def test_partial_browser_creation_resumes_without_duplicate_app_or_grant(graph_c
     assert prior == len(calls)
     assert calls.count(("POST", "applications")) == 1
     assert calls.count(("POST", "oauth2PermissionGrants")) == 2
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "missing",
+        "tenant",
+        "wrong-owner",
+        "extra",
+        "partial",
+        "duplicate",
+        "wrong-resource",
+        "missing-photo",
+    ],
+)
+def test_installed_browser_signin_preflight(graph_cli, capsys, case):
+    _, grants, principals, methods = graph_cli
+    api, _, browser, graph = principals
+    photo = dict(
+        clientId=browser["id"],
+        resourceId=api["id"],
+        principalId=uid(2),
+        consentType="Principal",
+        scope=entra.PHOTO,
+        id=uid(51),
+    )
+    signin = photo | dict(resourceId=graph["id"], scope="profile openid", id=uid(52))
+    if case != "missing-photo":
+        grants.append(photo)
+    changes = {
+        "tenant": {"consentType": "AllPrincipals", "principalId": None},
+        "wrong-owner": {"principalId": uid(99)},
+        "extra": {"scope": "openid profile User.Read"},
+        "partial": {"scope": "openid"},
+        "wrong-resource": {"resourceId": uid(96)},
+    }
+    if case != "missing":
+        grants.append(signin | changes.get(case, {}))
+    if case == "duplicate":
+        grants.append(signin | {"id": uid(53)})
+    sys.argv.append("--require-browser-signin")
+    if case in {"valid", "missing-photo"}:
+        entra.main()
+        report = json.loads(capsys.readouterr().out.split("Graph review digest")[0])
+        assert report["photo-review"]["singleUserGrant"]["add"] == (
+            [entra.PHOTO] if case == "missing-photo" else []
+        )
+    else:
+        with pytest.raises(SystemExit, match="consent"):
+            entra.main()
+    assert set(methods) == {"GET"}

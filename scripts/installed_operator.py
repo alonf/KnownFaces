@@ -126,7 +126,9 @@ def main():
                 flush=True,
             )
             require_current_grants(
-                op.graph_preview(op.graph_args(args.config, p))["diff"]
+                op.graph_preview(
+                    [*op.graph_args(args.config, p), "--require-browser-signin"]
+                )["diff"]
             )
             result = {
                 "state": "success",
