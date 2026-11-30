@@ -43,12 +43,17 @@ def main():
     base = github_api(
         f"repos/{repo}/environments/knownfaces-routine/variables/KF_ROUTINE_BASE"
     )["value"]
-    eligible(base, sha)
+    variables = github_api(f"repos/{repo}/environments/knownfaces-routine/variables?per_page=100")
+    pins = {v["name"]: v["value"] for v in variables["variables"]}
+    controls = pins.get("KF_ROUTINE_POLICY_BASE", base)
+    if sha != base:
+        eligible(controls, sha)
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         workstation_ssh(args.connection, folder)
         old = guest("sudo -n cat /opt/knownfaces-home/current/commit").decode().strip()
-        eligible(base, old)
+        if old != base:
+            eligible(controls, old)
         policy = folder / "policy.json"
         policy.write_bytes(guest("sudo -n cat /etc/knownfaces/policy.json"))
         check_production_policy(policy, cfg)

@@ -3,6 +3,7 @@
 .github/workflows/azure-access.yml
 .github/workflows/azure.yml
 .github/workflows/ci.yml
+.github/workflows/installed-writer.yml
 .github/workflows/production.yml
 .github/workflows/resume-activation.yml
 .github/workflows/routine.yml
@@ -32,6 +33,7 @@ gateway/routine.test.cjs
 gateway/start-private-package.cjs
 infra/bicepconfig.json
 infra/bootstrap/groups.bicep
+infra/bootstrap/installed-activation.bicep
 infra/bootstrap/permissions.bicep
 infra/bootstrap/resource-access.bicep
 infra/bootstrap/trust.bicep
@@ -105,6 +107,8 @@ scripts/configure_entra.py
 scripts/configure_github.py
 scripts/fixtures.py
 scripts/install-bicep.sh
+scripts/installed_activation.py
+scripts/installed_operator.py
 scripts/package_gateway.py
 scripts/production_operator.py
 scripts/production_release.py
@@ -121,6 +125,7 @@ tests/check-remote-edge.sh
 tests/marker_vision.py
 tests/test_deployment.py
 tests/test_entra_release.py
+tests/test_installed_dispatch.py
 tests/test_loader.py
 tests/test_mixed.py
 tests/test_release.py
