@@ -230,6 +230,64 @@ def test_production_activation_requires_exact_blocked_package():
 
 
 @pytest.mark.parametrize(
+    "case,allowed",
+    [
+        ("observed", True),
+        ("existing-default", True),
+        ("explicit", False),
+        ("windows", False),
+        ("other-site", False),
+        ("runtime-changed", False),
+        ("unrelated", False),
+        ("unrecognized-version", False),
+        ("explicit-null", False),
+    ],
+)
+def test_parent_framework_default_only_on_pinned_linux_runtime(case, allowed):
+    from copy import deepcopy
+    from scripts.azure_release import production_activation
+
+    site = "/subscriptions/sub/resourcegroups/group/providers/microsoft.web/sites/site"
+    before = {
+        "kind": "app,linux",
+        "properties": {
+            "reserved": True,
+            "publicNetworkAccess": "Disabled",
+            "siteConfig": {"linuxFxVersion": "NODE|22-lts"},
+        },
+    }
+    after = deepcopy(before)
+    after["properties"]["publicNetworkAccess"] = "Enabled"
+    old = before["properties"]["siteConfig"]
+    new = after["properties"]["siteConfig"]
+    new["netFrameworkVersion"] = {
+        "existing-default": "v4.0",
+        "unrecognized-version": "v4.8",
+    }.get(case, "v4.6")
+    if case == "explicit":
+        old["netFrameworkVersion"] = "v4.0"
+    if case == "explicit-null":
+        old["netFrameworkVersion"] = None
+    if case == "windows":
+        before["kind"] = after["kind"] = "app"
+        before["properties"]["reserved"] = after["properties"]["reserved"] = False
+    if case == "runtime-changed":
+        new["linuxFxVersion"] = "NODE|24-lts"
+    if case == "unrelated":
+        after["properties"]["httpsOnly"] = False
+    change = dict(
+        resourceId=site if case != "other-site" else site + "2",
+        before=before,
+        after=after,
+    )
+    if allowed:
+        production_activation(change, None, "production", production_site_id=site)
+    else:
+        with pytest.raises(ValueError, match="unrelated"):
+            production_activation(change, None, "production", production_site_id=site)
+
+
+@pytest.mark.parametrize(
     "state,relay,production",
     [
         ("production-blocked", False, True),
