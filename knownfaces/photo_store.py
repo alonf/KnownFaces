@@ -55,6 +55,12 @@ CREATE TABLE IF NOT EXISTS person_body_samples (
  snapshot TEXT NOT NULL, target TEXT NOT NULL, person TEXT NOT NULL REFERENCES matching_participants ON DELETE CASCADE,
  digest TEXT NOT NULL, model TEXT NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(snapshot,target));
 CREATE INDEX IF NOT EXISTS body_sample_person ON person_body_samples(person);
+CREATE TABLE IF NOT EXISTS body_match_evidence (
+ snapshot TEXT NOT NULL REFERENCES ring_photos ON DELETE CASCADE, target TEXT NOT NULL,
+ sample_snapshot TEXT NOT NULL, sample_target TEXT NOT NULL, score REAL NOT NULL,
+ PRIMARY KEY(snapshot,target,sample_snapshot,sample_target),
+ FOREIGN KEY(sample_snapshot,sample_target) REFERENCES person_body_samples(snapshot,target) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS body_match_sample ON body_match_evidence(sample_snapshot,sample_target);
 CREATE TABLE IF NOT EXISTS matching_decisions (snapshot TEXT NOT NULL REFERENCES ring_photos ON DELETE CASCADE,target TEXT NOT NULL, at TEXT NOT NULL, result TEXT NOT NULL, person TEXT REFERENCES people ON DELETE SET NULL);
 CREATE TABLE IF NOT EXISTS person_tag_outcomes (
  snapshot TEXT NOT NULL REFERENCES ring_photos ON DELETE CASCADE, target TEXT NOT NULL,
@@ -278,24 +284,27 @@ def view(photo, review, db):
         item["revision"] = item.get("revision", 0) + count
         item["canUndo"] = bool(stack)
         raw = item.get("modelMatch")
-        if (
-            raw
-            and raw.get("modality") == "body"
-            and not db.execute(
-                """SELECT 1 FROM matching_participants m JOIN person_body_samples s ON s.person=m.person
-            WHERE m.person=? AND m.owner=? AND m.body=1 AND s.model=? AND s.digest<>? LIMIT 1""",
+        if raw and raw.get("modality") == "body":
+            score = db.execute(
+                """SELECT max(e.score) FROM body_match_evidence e
+                JOIN person_body_samples s ON (s.snapshot,s.target)=(e.sample_snapshot,e.sample_target)
+                JOIN matching_participants m ON m.person=s.person
+                WHERE e.snapshot=? AND e.target=? AND s.person=? AND m.owner=? AND m.body=1
+                AND s.model=? AND s.digest<>?""",
                 (
+                    photo["id"],
+                    key,
                     raw["personId"],
                     photo["owner"],
                     body_matching.VERSION,
                     photo["digest"],
                 ),
-            ).fetchone()
-        ):
-            item.update(
-                modelMatch=None,
-                modelResult="no_match" if item.get("faceId") else "no_usable_face",
-            )
+            ).fetchone()[0]
+            # Pre-upgrade decisions have no verifiable sample provenance.
+            if score is None:
+                item.update(modelMatch=None, modelResult="no_match")
+            else:
+                item["modelMatch"] = dict(raw, similarity=round(score, 4))
 
         name = item.get("ownerLabel")
         person = None
@@ -528,9 +537,42 @@ class PhotoStore(Store):
                 )
             if ack or row["delivered"] or not row["decision"]:
                 return {"action": "already_handled"}
+            decision = json.loads(row["decision"])
             if row["snapshot"]:
-                authorize_row(db, self.policy, actor, row["snapshot"])
-            return dict(json.loads(row["decision"]), deliveryKey=row["delivery_key"])
+                photo = authorize_row(db, self.policy, actor, row["snapshot"])
+                # An undelivered notification can outlive the samples it cited.
+                # Only retract or refresh body evidence already in that notification.
+                reported = [
+                    p
+                    for p in decision.get("people", [])
+                    if (p.get("modelMatch") or {}).get("modality") == "body"
+                ]
+                if reported:
+                    current = {
+                        p["personObservationId"]: p.get("modelMatch")
+                        for p in view(photo, self.policy.photo_review, db)["people"]
+                    }
+                    for person in reported:
+                        match = current.get(person["personObservationId"])
+                        if (
+                            not match
+                            or match.get("modality") != "body"
+                            or match["personId"] != person["modelMatch"]["personId"]
+                        ):
+                            match = None
+                        person["modelMatch"] = match
+                        if not match:
+                            person["modelResult"] = "no_match"
+                        if person["result"] == "possible_body":
+                            person.update(
+                                identity=match,
+                                result="possible_body" if match else "no_match",
+                            )
+                    if decision["status"] == "possible_body" and not any(
+                        p["result"] == "possible_body" for p in reported
+                    ):
+                        decision.update(status="no_match", description="Unknown")
+            return dict(decision, deliveryKey=row["delivery_key"])
 
     def alerted(self, actor, camera, event):
         with self.connection() as db:
@@ -883,12 +925,16 @@ class PhotoStore(Store):
                     results.append(result)
                 body_gallery = list(
                     write.execute(
-                        """SELECT p.person,i.full_name,s.vector FROM person_body_samples s
+                        """SELECT p.person,i.full_name,s.vector,s.snapshot,s.target FROM person_body_samples s
                     JOIN matching_participants p ON p.person=s.person JOIN people i ON i.id=p.person
                     WHERE p.owner=? AND p.body=1 AND s.digest<>? AND s.model=?""",
                         (actor, current["digest"], body_matching.VERSION),
                     )
                 )
+                write.execute(
+                    "DELETE FROM body_match_evidence WHERE snapshot=?", (sid,)
+                )
+                support = {}
                 oriented = raster(current["original"]) if body_gallery else None
                 for item in people:
                     previous_body = (item.get("modelMatch") or {}).get(
@@ -903,16 +949,18 @@ class PhotoStore(Store):
                         )
                     if body_gallery and item.get("source") != "face":
                         vec, _ = self.body_vector(current, item, people, oriented)
-                        hit = (
+                        scored = (
                             body_matching.candidate(vec, body_gallery)
                             if vec is not None
                             else None
                         )
+                        hit, refs = scored if scored else (None, [])
                         face_match = item.get("modelMatch")
                         if vec is not None and not face_match:
                             item["modelResult"] = "no_match"
                         if hit and not face_match:
                             item.update(modelMatch=hit, modelResult="possible_body")
+                            support[item["personObservationId"]] = refs
                         elif (
                             hit
                             and face_match
@@ -937,6 +985,15 @@ class PhotoStore(Store):
                             modelResult="no_match"
                             if item["faceId"]
                             else "no_usable_face",
+                        )
+                    if item["modelResult"] == "possible_body":
+                        target = item["personObservationId"]
+                        write.executemany(
+                            "INSERT INTO body_match_evidence VALUES(?,?,?,?,?)",
+                            [
+                                (sid, target, source, region, score)
+                                for source, region, score in support[target]
+                            ],
                         )
                     old = (
                         prior_people.get(item["personObservationId"], {}).get(
@@ -1114,9 +1171,6 @@ class PhotoStore(Store):
                 (sid, key),
             )
             return
-        db.execute(
-            "DELETE FROM person_body_samples WHERE snapshot=? AND target=?", (sid, key)
-        )
         face = body = False
         reasons = []
         if action == "label" and profile and name:
@@ -1144,17 +1198,22 @@ class PhotoStore(Store):
             if profile["body"]:
                 vector, reason = self.body_vector(row, item, people)
                 if vector is not None:
-                    db.execute(
-                        "INSERT INTO person_body_samples VALUES(?,?,?,?,?,?)",
-                        (
-                            sid,
-                            key,
-                            person,
-                            row["digest"],
-                            body_matching.VERSION,
-                            vector.tobytes(),
-                        ),
+                    sample = (
+                        person,
+                        row["digest"],
+                        body_matching.VERSION,
+                        vector.tobytes(),
                     )
+                    existing = db.execute(
+                        "SELECT person,digest,model,vector FROM person_body_samples WHERE snapshot=? AND target=?",
+                        (sid, key),
+                    ).fetchone()
+                    # REPLACE cascades to dependent evidence; an unchanged save must not.
+                    if existing is None or tuple(existing) != sample:
+                        db.execute(
+                            "INSERT OR REPLACE INTO person_body_samples VALUES(?,?,?,?,?,?)",
+                            (sid, key, *sample),
+                        )
                     body = True
                 else:
                     reasons.append(reason)
@@ -1162,6 +1221,11 @@ class PhotoStore(Store):
                 reasons.append("Body matching disabled")
         else:
             reasons.append("No matching opt-in enabled for this save")
+        if not body:
+            db.execute(
+                "DELETE FROM person_body_samples WHERE snapshot=? AND target=?",
+                (sid, key),
+            )
         outcome = dict(
             samples="Face and body"
             if face and body

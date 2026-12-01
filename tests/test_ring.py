@@ -1954,11 +1954,13 @@ def test_weak_and_ambiguous_body_evidence():
             person,
             person,
             np.array([score, (1 - score**2) ** 0.5], np.float32).tobytes(),
+            "snapshot",
+            person,
         )
 
     assert candidate(vec, [gallery("a", 0.7)]) is None
     assert candidate(vec, [gallery("a", 0.97), gallery("b", 0.95)]) is None
-    assert candidate(vec, [gallery("a", 0.97), gallery("b", 0.8)])["personId"] == "a"
+    assert candidate(vec, [gallery("a", 0.97), gallery("b", 0.8)])[0]["personId"] == "a"
 
 
 def test_body_only_save_resize_and_label_only_without_consent(flow, monkeypatch):

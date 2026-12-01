@@ -65,14 +65,26 @@ def extract(image, box, others):
 
 def candidate(vector, rows):
     scores = {}
-    for person, name, sample in rows:
+    for person, name, sample, snapshot, target in rows:
         score = float(vector @ np.frombuffer(sample, np.float32))
         if np.isfinite(score):
-            scores[(person, name)] = max(scores.get((person, name), -1), score)
-    ordered = sorted(scores.items(), key=lambda item: item[1], reverse=True)
-    if not ordered:
+            scores.setdefault((person, name), []).append((snapshot, target, score))
+    ranked = sorted(
+        ((max(s for _, _, s in refs), identity) for identity, refs in scores.items()),
+        reverse=True,
+    )
+    if not ranked:
         return None
-    (person, name), best = ordered[0]
-    if best < 0.90 or (len(ordered) > 1 and best - ordered[1][1] < 0.10):
+    best, (person, name) = ranked[0]
+    runner = ranked[1][0] if len(ranked) > 1 else -1
+    # Each surviving example must independently clear both original cutoffs.
+    evidence = [
+        ref
+        for ref in scores[(person, name)]
+        if ref[2] >= 0.90 and ref[2] - runner >= 0.10
+    ]
+    if not evidence:
         return None
-    return dict(personId=person, name=name, similarity=round(best, 4), modality="body")
+    return dict(
+        personId=person, name=name, similarity=round(best, 4), modality="body"
+    ), evidence
