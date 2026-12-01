@@ -5,9 +5,9 @@ const fs = require('node:fs');
 const code = fs.readFileSync('knownfaces/static/review-auth.js', 'utf8');
 const path = '/photos/01234567-89ab-4cde-8123-456789abcdef';
 const scope = 'api://fixture/knownfaces.photo.view';
-async function run(pathname, loggedIn, callback, edit = false) {
+async function run(pathname, loggedIn, callback, edit = false, navigate = false) {
   const calls = [], elements = {};
-  let serial = 0, save;
+  let serial = 0, save, nextOptions;
   const window = {}; window.self = window.top = window;
   class Auth {
     async initialize() {}
@@ -19,6 +19,7 @@ async function run(pathname, loggedIn, callback, edit = false) {
   }
   const ctx = {window, msal:{PublicClientApplication:Auth},location:{pathname,origin:'https://fixture.invalid',replace:path=>calls.push(['return',path])},
     document:{querySelector:()=>({})}, el:id=>elements[id] ??= {}, URL:{createObjectURL:()=>'blob:test',revokeObjectURL(){}},
+    nextFromPhoto:(_photo, local, options)=>{assert.equal(local,false); nextOptions=options;},
     reviewWritePath:()=>"/label",message:()=>{},showPhoto:(_, image, callback)=>{save=callback; calls.push(['display',image]);},
     fetch:async(path,opts)=>{
       calls.push(['fetch',path,opts.headers?.Authorization,opts.cache]);
@@ -27,6 +28,7 @@ async function run(pathname, loggedIn, callback, edit = false) {
   window.addEventListener=()=>{};
   await vm.runInNewContext(code+'\nopenRemotePhoto()',ctx);
   if (edit) await save({box:[1,1,5,5],revision:0,ownerLabel:'Fixture'});
+  if (navigate) { const options=await nextOptions(); calls.push(['next',options.headers.Authorization,options.cache]); }
   return calls;
 }
 test('browser redirect restores only a validated snapshot and displays its authenticated preview',async()=>{
@@ -48,4 +50,9 @@ test('label write and refreshed preview use the same fresh token',async()=>{
     ['fetch',url+'/preview','Bearer fixture-3','no-store'],
     ['display','blob:test'],
   ]);
+});
+
+test('next-photo navigation obtains fresh owner credentials without caching',async()=>{
+  const calls=await run(path,true,null,true,true);
+  assert.deepEqual(calls.at(-1),['next','Bearer fixture-4','no-store']);
 });
