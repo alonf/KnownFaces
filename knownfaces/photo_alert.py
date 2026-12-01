@@ -22,6 +22,7 @@ async def prepare(*, saved, analyze, claim, budget, visible):
         "status": status,
         "description": {
             "match": "Matched",
+            "possible_body": "Possible body match · confirm in private review",
             "confirmed": "Confirmed by you",
             "no_match": "Unknown",
             "no_usable_face": "No usable face",

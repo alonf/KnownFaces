@@ -99,3 +99,19 @@ The existing app SHALL present authorized, paginated Needs review and Recent pho
 - **WHEN** the owner loads another page of Recent or Needs review after the last photo on the preceding page expires or is revoked
 - **THEN** the collection continues in descending capture time and snapshot ID order and applies current access and retention rules to the returned photos
 - **AND** the service rejects an invalid cursor or one issued for another owner or collection, and the browser offers to reload the collection from the beginning
+
+### Requirement: Consented matching from saved observations
+The home service SHALL save a selected owner tag independently of matching eligibility. A trusted operator MAY record participant opt-in and owner authorization separately for face and body matching. A subsequent explicit tag save for that identity SHALL add only usable authorized samples. Neither past tags nor automatic suggestions enroll a participant.
+
+#### Scenario: Group with one selected person
+- **WHEN** the owner selects or adjusts one region and saves a tag
+- **THEN** the service preserves the other observations, reuses the clearly linked face, and reports the sampled modalities or the reason for tag only
+
+#### Scenario: Body-only suggestion
+- **WHEN** an independent photo has an unambiguous strong body candidate and no conflicting face evidence
+- **THEN** the private review may report a possible body match and the sighting remains unconfirmed until owner confirmation
+
+#### Scenario: Correction and withdrawal
+- **WHEN** the owner changes an observation's identity
+- **THEN** its previous samples cannot support future matches
+- **AND** removing a matching sample alone preserves authorized history while full identity withdrawal covers independent faces

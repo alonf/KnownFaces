@@ -103,7 +103,8 @@ class RemoteStore(Store):
         if not person and self.policy.photo_review:
             with self.connection() as db:
                 if db.execute(
-                    "SELECT 1 FROM ring_refs WHERE person=? AND owner=?",
+                    """SELECT 1 FROM ring_refs WHERE person=?1 AND owner=?2
+                    UNION ALL SELECT 1 FROM photo_reference_people WHERE person=?1 AND owner=?2 LIMIT 1""",
                     (subject, owner_id(self.policy)),
                 ).fetchone():
                     person = subject

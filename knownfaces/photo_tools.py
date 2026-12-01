@@ -8,7 +8,7 @@ from uuid import UUID
 
 from mcp import types
 from mcp.server.mcpserver import Context
-from pydantic import StrictInt
+from pydantic import StrictBool, StrictInt
 from starlette.concurrency import run_in_threadpool
 
 from .photo_alert import prepare
@@ -25,7 +25,7 @@ Report model matches as suggestions, lookup failures as unavailable, and timeout
 a person but the detector found none, say no usable face. Late results are available on request in the review app.
 For identification, send only the exact event JPEG if useful. Report each effective identity by its name, no_match as Unknown, no_usable_face as No usable face, and failed or pending as Recognition unavailable. Include unlinked faces once. Use correct_photo_observation for a wrong candidate, a non-person detection, or undo. Name a replacement only when the owner supplied it. Labels are owner assertions. Before a label or correction, resolve the exact snapshot and selection. If ambiguous,
 display preview_photo and ask which numbered person. For a missed detection use a box in the original oriented
-pixel coordinates, scaling from the displayed image. Never infer consent to enroll from a request to label a person."""
+pixel coordinates, scaling from the displayed image. Only a locally pre-authorized participant can supply matching examples on Save tag. Never infer consent. Report possible_body only as Possible match: [name] · body in the owner’s private review; it is not a confirmed sighting."""
 
 SCOPES = {
     "knownfaces_app": "knownfaces.read",
@@ -36,6 +36,7 @@ SCOPES = {
     "label_person": "knownfaces.label",
     "correct_photo_observation": "knownfaces.label",
     "enroll_face": "knownfaces.enroll",
+    "remove_face_reference": "knownfaces.enroll",
     "prepare_photo_alert": "knownfaces.intake",
     "photo_alert_delivery": "knownfaces.intake",
 }
@@ -181,7 +182,13 @@ def register(tool, base, policy):
     @tool("review_photo")
     def review(ctx: Context, snapshotId: UUID) -> dict[str, Any]:
         """Read authorized saved results and stable observation IDs. Boxes use EXIF-corrected source pixels [left,top,width,height]."""
-        return store.read(actor(ctx), snapshotId)
+        result = store.read(actor(ctx), snapshotId)
+        if "knownfaces.label" in (
+            set(ctx.request_context.request.state.principal.scopes)
+            & policy.enabled_scopes
+        ):
+            result["identityChoices"] = store.participant_choices(actor(ctx))
+        return result
 
     @tool("preview_photo")
     def preview(
@@ -214,8 +221,9 @@ def register(tool, base, policy):
         box: list[StrictInt] | None = None,
         faceId: UUID | None = None,
         requestId: UUID | None = None,
+        identityId: UUID | None = None,
     ) -> dict[str, Any]:
-        """Save only an explicit owner label, or null to remove it. Select exactly one observation ID or pixel box. Use revision 0 for a new box. If ambiguous show preview and ask before calling."""
+        """Save tag for one selected person. Optionally adjust their box or select an existing identityId. A locally enabled participant supplies eligible face and body samples on this save. Use revision 0 for a new box. Ask if ambiguous."""
         if faceId and personObservationId:
             raise ValueError("Select one person or unlinked face")
         target = personObservationId or faceId
@@ -229,6 +237,7 @@ def register(tool, base, policy):
             ownerLabel,
             ownerApproved,
             request_id=str(requestId) if requestId else None,
+            identity_id=str(identityId) if identityId else None,
         )
 
     @tool("correct_photo_observation")
@@ -263,23 +272,53 @@ def register(tool, base, policy):
         ctx: Context,
         snapshotId: UUID,
         imageRevision: str,
-        personObservationId: UUID,
-        revision: int,
-        ownerApproved: bool,
-        subjectOptedIn: bool,
+        revision: StrictInt,
+        ownerApproved: StrictBool,
+        subjectOptedIn: StrictBool,
+        personObservationId: UUID | None = None,
+        faceId: UUID | None = None,
+        ownerLabel: str | None = None,
+        requestId: UUID | None = None,
     ) -> dict[str, Any]:
-        """Enroll only the selected labeled usable face after separate explicit owner approval and the person's opt-in. A label alone never supplies consent."""
-        return store.change(
+        """Use the exact saved face as a reference after subject opt-in and explicit owner approval. Select one person or face. An optional ownerLabel saves a tag atomically and also requires the label grant. Reuse requestId on retry."""
+        if bool(personObservationId) == bool(faceId):
+            raise ValueError("Select exactly one person or face")
+        return store.reference(
             actor(ctx),
+            ctx.request_context.request.state.principal.scopes,
             str(snapshotId),
             imageRevision,
-            str(personObservationId),
-            None,
+            str(personObservationId or faceId),
             revision,
-            None,
+            "add",
             ownerApproved,
-            enroll=True,
-            consent=subjectOptedIn,
+            subjectOptedIn,
+            ownerLabel,
+            str(requestId) if requestId else None,
+            by_face=faceId is not None,
+        )
+
+    @tool("remove_face_reference")
+    def remove_reference(
+        ctx: Context,
+        snapshotId: UUID,
+        imageRevision: str,
+        faceId: UUID,
+        revision: StrictInt,
+        ownerApproved: StrictBool,
+        requestId: UUID,
+    ) -> dict[str, Any]:
+        """Remove only this saved face's reference from future matching. The photo and tag remain. Reuse requestId on retry."""
+        return store.reference(
+            actor(ctx),
+            ctx.request_context.request.state.principal.scopes,
+            str(snapshotId),
+            imageRevision,
+            str(faceId),
+            revision,
+            "remove",
+            ownerApproved,
+            request_id=str(requestId),
         )
 
     return store

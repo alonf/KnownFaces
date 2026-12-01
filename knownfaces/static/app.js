@@ -66,6 +66,7 @@ function date(time) {
 }
 const resultNames = {
   match: "Matched",
+  possible_body: "Possible match · body",
   confirmed: "Confirmed by you",
   no_match: "Unknown",
   no_usable_face: "No usable face",
@@ -73,6 +74,10 @@ const resultNames = {
   pending: "Recognition pending",
   failed: "Recognition unavailable",
 };
+function reviewWritePath(selection) {
+  if (selection.referenceAction) return "/reference";
+  return selection.action ? "/correct" : "/label";
+}
 function showPhoto(review, previewUrl, saveLabel) {
   const items = [
     ...review.people,
@@ -114,10 +119,57 @@ function showPhoto(review, previewUrl, saveLabel) {
   let selected = null;
   const actions = el("photo-actions");
   actions.hidden = true;
+  const reference = el("reference-controls");
+  const remove = el("remove-reference");
+  const canEnroll = review.canEnroll && typeof saveLabel === "function";
+  reference.hidden = true;
+  const choices = el("tag-identity");
+  choices.replaceChildren(
+    new Option("Enter a name", ""),
+    ...(review.identityChoices || []).map(
+      (p) => new Option(p.name, p.personId),
+    ),
+  );
+  choices.onchange = () => {
+    if (choices.value) input.value = choices.selectedOptions[0].text;
+  };
+  input.oninput = () => {
+    choices.value = "";
+  };
+  let adjusting = null;
+  function referenceState() {
+    const outcome = selected?.tagOutcome;
+    reference.hidden = !target;
+    el("reference-state").textContent = outcome
+      ? [outcome.samples, ...outcome.reasons].join(" · ")
+      : "";
+    remove.hidden = !canEnroll || !selected?.reference;
+  }
+  async function saveReference(operation, item) {
+    await saveLabel({
+      referenceAction: operation,
+      faceId: item.faceId,
+      revision: item.revision,
+      imageRevision: review.imageRevision,
+      ownerApproved: true,
+      requestId: crypto.randomUUID(),
+    });
+    message("Face reference removed. The photo and tag are retained.");
+  }
+  remove.onclick = run(() => saveReference("remove", selected));
+  el("adjust-box").onclick = () => {
+    if (!selected?.personObservationId) return;
+    adjusting = { key: target, item: selected };
+    drawing(true);
+    hint.textContent = "Draw the new bounds for this person.";
+  };
   function choose(key, box, label, item = null) {
+    adjusting = null;
     selected = item;
+    el("adjust-box").hidden = !item?.personObservationId;
     actions.hidden = !editable || !item;
-    el("wrong-match").hidden = item?.result !== "match" || !item.modelMatch;
+    el("wrong-match").hidden =
+      !["match", "possible_body"].includes(item?.result) || !item.modelMatch;
     el("undo-target").hidden = !item?.canUndo;
     drawing(false);
     el("photo-coordinates").open = false;
@@ -125,7 +177,9 @@ function showPhoto(review, previewUrl, saveLabel) {
       form.elements[name].value = "";
     target = key;
     mark(box);
-    input.value = label || "";
+    input.value = label || item?.modelMatch?.name || "";
+    choices.value = "";
+    referenceState();
     input.disabled = submit.disabled = !editable;
     hint.textContent =
       "Enter a name to confirm it. For a wrong match, a replacement name is optional.";
@@ -203,7 +257,7 @@ function showPhoto(review, previewUrl, saveLabel) {
     el("photo-hint").textContent =
       action === "undo" ? "Correction undone." : "Correction saved.";
   }
-  if (editable && review.dismissed?.length) {
+  if ((editable || canEnroll) && review.dismissed?.length) {
     const details = document.createElement("details");
     details.append(
       text("summary", "Dismissed observations · " + review.dismissed.length),
@@ -215,7 +269,19 @@ function showPhoto(review, previewUrl, saveLabel) {
       );
       undo.type = "button";
       undo.onclick = run(() => correct("undo", p.targetId, p.revision));
-      details.append(undo);
+      if (editable) details.append(undo);
+      if (canEnroll && p.reference) {
+        const drop = text(
+          "button",
+          "Remove reference for " +
+            p.reference.name +
+            " at " +
+            p.box.slice(0, 2).join(", "),
+        );
+        drop.type = "button";
+        drop.onclick = run(() => saveReference("remove", p));
+        details.append(drop);
+      }
     });
     hidden.append(details);
   }
@@ -226,7 +292,12 @@ function showPhoto(review, previewUrl, saveLabel) {
       ["undo-target", "undo"],
     ]) {
       el(id).onclick = run(async () => {
-        if (!selected || (action === "reject" && selected.result !== "match")) return;
+        if (
+          !selected ||
+          (action === "reject" &&
+            !["match", "possible_body"].includes(selected.result))
+        )
+          return;
         const extra =
           action === "reject"
             ? { candidateId: selected.modelMatch.personId }
@@ -234,7 +305,8 @@ function showPhoto(review, previewUrl, saveLabel) {
         if (
           action === "reject" &&
           input.value.trim() &&
-          input.value.trim() !== selected.ownerLabel
+          input.value.trim() !== selected.ownerLabel &&
+          input.value.trim() !== selected.modelMatch?.name
         )
           extra.replacementName = input.value.trim();
         await correct(
@@ -275,7 +347,9 @@ function showPhoto(review, previewUrl, saveLabel) {
   draw.onclick = () => {
     const enable = !overlay.classList.contains("drawing");
     drawing(enable);
-    start = pointer = target = selected = null;
+    start = pointer = target = selected = adjusting = null;
+    choices.value = "";
+    reference.hidden = true;
     actions.hidden = true;
     selection.setAttribute("width", 0);
     input.value = "";
@@ -327,7 +401,11 @@ function showPhoto(review, previewUrl, saveLabel) {
     if (!start || pointer !== event.pointerId) return;
     const box = rectangle(event);
     start = pointer = null;
-    if (box[2] && box[3]) choose({ box, revision: 0 }, box, "");
+    if (box[2] && box[3]) {
+      if (adjusting)
+        choose({ ...adjusting.key, box }, box, input.value, adjusting.item);
+      else choose({ box, revision: 0 }, box, "");
+    }
   };
   overlay.onpointercancel = () => {
     start = pointer = null;
@@ -337,19 +415,37 @@ function showPhoto(review, previewUrl, saveLabel) {
     if (!target || submit.disabled || !input.value.trim()) return;
     submit.disabled = true;
     try {
-      await saveLabel({
+      const updated = await saveLabel({
         ...target,
+        ...(choices.value ? { identityId: choices.value } : {}),
         requestId: crypto.randomUUID(),
         imageRevision: review.imageRevision,
         ownerLabel: input.value.trim(),
       });
-      hint.textContent = "Label saved.";
+      const key = target.personObservationId || target.faceId;
+      const saved = [
+        ...(updated?.people || []),
+        ...(updated?.faces || []),
+      ].find((p) =>
+        key
+          ? (p.personObservationId || p.faceId) === key
+          : JSON.stringify(p.box) === JSON.stringify(target.box),
+      );
+      message(
+        [
+          "Tag saved",
+          saved?.tagOutcome?.samples,
+          ...(saved?.tagOutcome?.reasons || []),
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      );
     } finally {
       submit.disabled = input.disabled;
     }
   });
 }
-async function showReviewHome(fetchOptions, local) {
+async function showReviewHome(fetchOptions, local, openSaved) {
   document.title = "Photo review · KnownFaces";
   el("directory").hidden = false;
   el("review-home").hidden = false;
@@ -427,7 +523,18 @@ async function showReviewHome(fetchOptions, local) {
                 (item.needsReview ? "Needs review" : resultNames[item.status]),
             ),
           );
-          grid.append(a);
+          if (section === "needs-review" && openSaved) {
+            const card = document.createElement("article");
+            const select = text("button", "Review people");
+            select.type = "button";
+            select.onclick = run(async () => {
+              await openSaved(item.snapshotId);
+              el("review-home").hidden = true;
+              el("photo-title").focus();
+            });
+            card.append(a, select);
+            grid.append(card);
+          } else grid.append(a);
           const image = await fetch(
             "/v1/photo-review/" + item.snapshotId + "/preview",
             options,
@@ -447,7 +554,9 @@ async function showReviewHome(fetchOptions, local) {
     } finally {
       buttons.forEach((b) => (b.disabled = false));
       loadMore.hidden = !cursor && !reloadRequired;
-      loadMore.textContent = reloadRequired ? "Reload photos" : "Load more photos";
+      loadMore.textContent = reloadRequired
+        ? "Reload photos"
+        : "Load more photos";
       loadMore.disabled = false;
       loading = false;
     }
@@ -458,6 +567,23 @@ async function showReviewHome(fetchOptions, local) {
   el("review-more").onclick = run(() => page(section, Boolean(cursor)));
   await page("needs-review");
 }
+async function openLocalSaved(snapshot) {
+  const url = "/v1/photo-review/" + encodeURIComponent(snapshot);
+  const review = await api(url);
+  signed(true);
+  document.body.classList.add("local-review");
+  function display(record) {
+    showPhoto(record, url + "/preview", async (selection) => {
+      const updated = await api(
+        url + reviewWritePath(selection),
+        json("POST", selection),
+      );
+      display(updated);
+      return updated;
+    });
+  }
+  display(review);
+}
 async function list(more = false) {
   if (location.pathname === "/photos") {
     document.body.classList.add("local-review");
@@ -465,24 +591,12 @@ async function list(more = false) {
     return showReviewHome(
       async () => ({ cache: "no-store", credentials: "same-origin" }),
       true,
+      openLocalSaved,
     );
   }
   const snapshot = new URLSearchParams(location.search).get("snapshot");
   if (snapshot && !more) {
-    const url = "/v1/photo-review/" + encodeURIComponent(snapshot);
-    const review = await api(url);
-    signed(true);
-    document.body.classList.add("local-review");
-    function display(record) {
-      showPhoto(record, url + "/preview", async (selection) => {
-        const updated = await api(
-          url + (selection.action ? "/correct" : "/label"),
-          json("POST", selection),
-        );
-        display(updated);
-      });
-    }
-    display(review);
+    await openLocalSaved(snapshot);
     return;
   }
   const query = new URLSearchParams({ cursor: more ? cursor : "" });

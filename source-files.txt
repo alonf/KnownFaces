@@ -56,6 +56,7 @@ infra/routine-access.bicep
 knownfaces/__init__.py
 knownfaces/app.py
 knownfaces/auth.py
+knownfaces/body_matching.py
 knownfaces/browser.py
 knownfaces/jobs.py
 knownfaces/manage.py
@@ -106,8 +107,10 @@ scripts/check_home_review.py
 scripts/ci.py
 scripts/configure_entra.py
 scripts/configure_github.py
+scripts/export_body_model.py
 scripts/fixtures.py
 scripts/install-bicep.sh
+scripts/install_body_model.py
 scripts/installed_activation.py
 scripts/installed_operator.py
 scripts/package_gateway.py
@@ -125,13 +128,14 @@ scripts/verify_gallery_restore.py
 source-files.txt
 tests/check-remote-edge.sh
 tests/marker_vision.py
+tests/native_reference_check.py
 tests/test_deployment.py
 tests/test_entra_release.py
 tests/test_installed_dispatch.py
 tests/test_loader.py
 tests/test_mixed.py
-tests/test_release.py
 tests/test_photo_screen.py
+tests/test_release.py
 tests/test_remote.py
 tests/test_resume_activation.py
 tests/test_ring.py

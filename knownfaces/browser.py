@@ -6,7 +6,7 @@ from uuid import UUID
 from typing import Literal
 
 import jwt
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictBool
 from fastapi import Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
@@ -21,18 +21,31 @@ ROUTE = re.compile(
 )
 SCOPE = "knownfaces.photo.view"
 LABEL_SCOPE = "knownfaces.label"
-LABEL_ROUTE = re.compile(rf"/v1/photo-review/{UUID_PATH}/(?:label|correct)")
+WRITE_ROUTE = re.compile(rf"/v1/photo-review/{UUID_PATH}/(?:label|correct|reference)")
 
 
 class LabelSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
     imageRevision: str = Field(pattern=r"^[a-f0-9]{64}$")
     revision: StrictInt = Field(ge=0)
+    identityId: UUID | None = None
     ownerLabel: str = Field(min_length=1, max_length=200)
     faceId: UUID | None = None
     requestId: UUID | None = None
     personObservationId: UUID | None = None
     box: list[StrictInt] | None = Field(default=None, min_length=4, max_length=4)
+
+
+class ReferenceSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    imageRevision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    revision: StrictInt = Field(ge=0)
+    faceId: UUID
+    referenceAction: Literal["add", "remove"]
+    ownerApproved: StrictBool
+    subjectOptedIn: StrictBool = False
+    ownerLabel: str | None = Field(default=None, min_length=1, max_length=200)
+    requestId: UUID
 
 
 class Correction(BaseModel):
@@ -67,6 +80,9 @@ def register(app, policy, store, verifier, audit):
             "clientId": str(review.browser_client_id),
             "authority": policy.issuer.removesuffix("/v2.0"),
             "scope": policy.scope_uri(SCOPE),
+            "enrollScope": policy.scope_uri("knownfaces.enroll")
+            if "enroll" in review.permissions
+            else None,
             "labelScope": policy.scope_uri(LABEL_SCOPE)
             if "label" in review.permissions
             else None,
@@ -94,9 +110,6 @@ def register(app, policy, store, verifier, audit):
         if SCOPE not in principal.scopes:
             return Response(status_code=403)
         return principal
-
-    def can_label(principal):
-        return "label" in review.permissions and LABEL_SCOPE in principal.scopes
 
     @app.get("/v1/photo-review/pages/{section}")
     @app.get("/v1/photo-review/pages/{section}/{cursor}")
@@ -141,23 +154,37 @@ def register(app, policy, store, verifier, audit):
         return (
             Response(result, media_type="image/jpeg")
             if preview
-            else JSONResponse(dict(result, canLabel=can_label(principal)))
+            else JSONResponse(
+                dict(result, **review_capabilities(store, principal.scopes))
+            )
         )
 
+    @app.post("/v1/photo-review/{sid:uuid}/reference")
     @app.post("/v1/photo-review/{sid:uuid}/correct")
     @app.post("/v1/photo-review/{sid:uuid}/label")
     async def save_label(sid: UUID, request: Request):
         principal = await authorized(request)
         if isinstance(principal, Response):
             return principal
-        if not can_label(principal):
-            await run_in_threadpool(audit, principal.actor, "browser_label", "denied")
+        reference = request.url.path.endswith("/reference")
+        required = "knownfaces.enroll" if reference else LABEL_SCOPE
+        if required not in (policy.enabled_scopes & set(principal.scopes)):
+            await run_in_threadpool(
+                audit,
+                principal.actor,
+                "browser_reference" if reference else "browser_label",
+                "denied",
+            )
             return Response(status_code=403)
         if request.headers.get("origin") not in (None, review.app_origin):
             return Response(status_code=403)
-        response = await write_review(store, owner_id(policy), sid, request)
+        response = await write_review(
+            store, owner_id(policy), sid, request, principal.scopes
+        )
         operation = (
-            "browser_correct"
+            "browser_reference"
+            if reference
+            else "browser_correct"
             if request.url.path.endswith("/correct")
             else "browser_label"
         )
@@ -170,7 +197,18 @@ def register(app, policy, store, verifier, audit):
         return response
 
 
-async def write_review(store, actor, sid, request):
+def review_capabilities(store, scopes):
+    allowed = store.policy.enabled_scopes & set(scopes)
+    return dict(
+        identityChoices=store.participant_choices(owner_id(store.policy))
+        if LABEL_SCOPE in allowed
+        else [],
+        canLabel=LABEL_SCOPE in allowed,
+        canEnroll="knownfaces.enroll" in allowed,
+    )
+
+
+async def write_review(store, actor, sid, request, scopes):
     if (
         request.headers.get("content-type", "").split(";")[0].lower()
         != "application/json"
@@ -182,6 +220,23 @@ async def write_review(store, actor, sid, request):
             return Response(status_code=413)
         body.extend(chunk)
     try:
+        if request.url.path.endswith("/reference"):
+            selection = ReferenceSelection.model_validate_json(body)
+            result = await run_in_threadpool(
+                store.reference,
+                actor,
+                scopes,
+                str(sid),
+                selection.imageRevision,
+                str(selection.faceId),
+                selection.revision,
+                selection.referenceAction,
+                selection.ownerApproved,
+                selection.subjectOptedIn,
+                selection.ownerLabel,
+                str(selection.requestId),
+            )
+            return JSONResponse(dict(result, **review_capabilities(store, scopes)))
         if request.url.path.endswith("/correct"):
             change = Correction.model_validate_json(body)
             result = await run_in_threadpool(
@@ -197,7 +252,7 @@ async def write_review(store, actor, sid, request):
                 candidate=str(change.candidateId) if change.candidateId else None,
                 request_id=str(change.requestId),
             )
-            return JSONResponse(dict(result, canLabel=True))
+            return JSONResponse(dict(result, **review_capabilities(store, scopes)))
         edit = LabelSelection.model_validate_json(body)
         if edit.faceId and edit.personObservationId:
             raise ValueError("Select one target")
@@ -212,12 +267,15 @@ async def write_review(store, actor, sid, request):
             edit.revision,
             edit.ownerLabel,
             True,
+            identity_id=str(edit.identityId) if edit.identityId else None,
             request_id=str(edit.requestId) if edit.requestId else None,
         )
     except Missing:
         return Response(status_code=404)
-    except Conflict:
-        return Response(status_code=409)
+    except PermissionError:
+        return Response(status_code=403)
+    except Conflict as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=409)
     except ValueError:
         return Response(status_code=422)
-    return JSONResponse(dict(result, canLabel=True))
+    return JSONResponse(dict(result, **review_capabilities(store, scopes)))

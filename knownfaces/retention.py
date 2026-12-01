@@ -93,8 +93,18 @@ def maintain(path, *, forget=None, apply=False, now=None, ring_snapshot=None):
                             json_extract(o.value,'$.faceId') IN (SELECT face FROM ring_refs WHERE person=?)
                             UNION SELECT p.id FROM ring_photos p,json_each(p.face_results) f
                             WHERE json_extract(f.value,'$.modelMatch.personId')=?
+                            UNION SELECT f.snapshot FROM ring_faces f JOIN ring_refs r ON r.face=f.id WHERE r.person=?
                             UNION SELECT snapshot FROM ring_sightings WHERE person=?)"""
-                    bind = (str(forget),) * 4
+                    bind = (str(forget),) * 5
+                    if "matching_decisions" in tables:
+                        where += " OR id IN (SELECT snapshot FROM matching_decisions WHERE person=?)"
+                        bind += (str(forget),)
+                    if "photo_reference_bindings" in tables:
+                        where += " OR id IN (SELECT snapshot FROM photo_reference_bindings WHERE person=?)"
+                        bind += (str(forget),)
+                    if "person_body_samples" in tables:
+                        where += " OR id IN (SELECT snapshot FROM person_body_samples WHERE person=?)"
+                        bind += (str(forget),)
                     if "photo_edits" in tables:
                         where += " OR id IN (SELECT snapshot FROM photo_edits WHERE person=? OR candidate=?)"
                         bind += (str(forget), str(forget))

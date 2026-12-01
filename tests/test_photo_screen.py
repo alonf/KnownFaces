@@ -140,6 +140,7 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
     )
     schemas = {t["name"]: t["inputSchema"] for t in result.json()["result"]["tools"]}
     assert {
+        "remove_face_reference",
         "correct_photo_observation",
         "label_person",
         "review_photo",
@@ -179,7 +180,7 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
                     # Replace only the external identity client. API traffic uses verified,
                     # ephemeral RSA-signed fixture tokens and the actual browser endpoints.
                     token = invoke.token(
-                        "knownfaces.photo.view knownfaces.label",
+                        "knownfaces.photo.view knownfaces.label knownfaces.enroll",
                         azp=str(policy.photo_review.browser_client_id),
                     )
                     js = """window.msal={PublicClientApplication:class {
@@ -225,6 +226,13 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
             page.goto(saved["reviewUrl"] if mobile else home)
             if not mobile:
                 page.get_by_role("link", name="Courtyard").first.wait_for()
+                page.get_by_role("button", name="Review people").first.click()
+                playwright.expect(page.locator("#review-home")).to_be_hidden()
+                playwright.expect(page.locator("#photo-people li")).to_have_count(2)
+                page.locator("#photo-people button").first.click()
+                page.get_by_role("button", name="Save tag", exact=True).click()
+                playwright.expect(page.locator("#status")).to_contain_text("Tag only")
+                page.get_by_role("link", name="All photos", exact=False).click()
                 page.get_by_role("button", name="Recent", exact=True).click()
                 page.get_by_role("button", name="Load more photos").click()
                 playwright.expect(
@@ -263,6 +271,17 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
             page.get_by_text("Dismissed observations", exact=False).click()
             page.get_by_role("button", name="Restore box", exact=False).click()
             playwright.expect(page.locator("#photo-people li")).to_have_count(2)
+            if mobile:
+                page.locator("#photo-people button").nth(1).click()
+                page.locator("#photo-label input[name=ownerLabel]").fill(
+                    "Fixture mobile"
+                )
+                page.get_by_role("button", name="Save tag", exact=True).click()
+                playwright.expect(page.locator("#status")).to_contain_text("Tag only")
+                current = invoke("review_photo", {"snapshotId": sid})
+                assert current["people"][1]["ownerLabel"] == "Fixture mobile"
+                assert current["people"][1]["reference"] is None
+                assert current["people"][0]["reference"] is None
             assert not errors
             ctx.close()
         browser.close()

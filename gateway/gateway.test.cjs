@@ -110,6 +110,10 @@ test('only exact review, paging and correction paths reach the review projection
   assert.equal((await request(port,correct,'POST',{authorization:'Bearer fixture','content-type':'application/json'},'{}')).statusCode,200);
   for (const path of ['/v1/photo-review/pages/all','/v1/photo-review/pages/recent/v1_'+'a'.repeat(108),'/v1/photo-review/pages/recent?cursor=x',correct])
     assert.equal((await request(port,path)).statusCode,404);
+  const reference = '/v1/photo-review/'+sid+'/reference';
+  assert.equal((await request(port,reference,'POST',{authorization:'Bearer fixture','content-type':'application/json'},'{}')).statusCode,200);
+  for (const [method,path] of [['GET',reference],['DELETE',reference],['POST',reference+'?enroll=1'],['POST','/v1/references']])
+    assert.equal((await request(port,path,method)).statusCode,404);
   const label = '/v1/photo-review/'+sid+'/label';
   assert.equal((await request(port,label,'POST',{authorization:'Bearer fixture','content-type':'application/json'},'{}')).statusCode,200);
   for (const [method,path] of [['GET',label],['PUT',label],['POST',label+'?x=1'],['POST',label+'/'],['POST',label.replace('label','enroll')]])

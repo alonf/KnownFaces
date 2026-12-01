@@ -195,7 +195,7 @@ def build_remote(policy, store, verifier):
         path = request.scope["path"]
         is_browser = web and (
             request.method == "GET" and browser.ROUTE.fullmatch(path) is not None
-            or request.method == "POST" and browser.LABEL_ROUTE.fullmatch(path) is not None
+            or request.method == "POST" and browser.WRITE_ROUTE.fullmatch(path) is not None
         )
         if is_browser and request.scope["query_string"]:
             return JSONResponse({"error": "not_found"}, 404)
