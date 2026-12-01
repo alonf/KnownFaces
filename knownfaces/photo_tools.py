@@ -8,7 +8,7 @@ from uuid import UUID
 
 from mcp import types
 from mcp.server.mcpserver import Context
-from pydantic import StrictInt
+from pydantic import StrictBool, StrictInt
 from starlette.concurrency import run_in_threadpool
 
 from .photo_alert import prepare
@@ -36,6 +36,7 @@ SCOPES = {
     "label_person": "knownfaces.label",
     "correct_photo_observation": "knownfaces.label",
     "enroll_face": "knownfaces.enroll",
+    "remove_face_reference": "knownfaces.enroll",
     "prepare_photo_alert": "knownfaces.intake",
     "photo_alert_delivery": "knownfaces.intake",
 }
@@ -263,23 +264,53 @@ def register(tool, base, policy):
         ctx: Context,
         snapshotId: UUID,
         imageRevision: str,
-        personObservationId: UUID,
-        revision: int,
-        ownerApproved: bool,
-        subjectOptedIn: bool,
+        revision: StrictInt,
+        ownerApproved: StrictBool,
+        subjectOptedIn: StrictBool,
+        personObservationId: UUID | None = None,
+        faceId: UUID | None = None,
+        ownerLabel: str | None = None,
+        requestId: UUID | None = None,
     ) -> dict[str, Any]:
-        """Enroll only the selected labeled usable face after separate explicit owner approval and the person's opt-in. A label alone never supplies consent."""
-        return store.change(
+        """Use the exact saved face as a reference after subject opt-in and explicit owner approval. Select one person or face. An optional ownerLabel saves a tag atomically and also requires the label grant. Reuse requestId on retry."""
+        if bool(personObservationId) == bool(faceId):
+            raise ValueError("Select exactly one person or face")
+        return store.reference(
             actor(ctx),
+            ctx.request_context.request.state.principal.scopes,
             str(snapshotId),
             imageRevision,
-            str(personObservationId),
-            None,
+            str(personObservationId or faceId),
             revision,
-            None,
+            "add",
             ownerApproved,
-            enroll=True,
-            consent=subjectOptedIn,
+            subjectOptedIn,
+            ownerLabel,
+            str(requestId) if requestId else None,
+            by_face=faceId is not None,
+        )
+
+    @tool("remove_face_reference")
+    def remove_reference(
+        ctx: Context,
+        snapshotId: UUID,
+        imageRevision: str,
+        faceId: UUID,
+        revision: StrictInt,
+        ownerApproved: StrictBool,
+        requestId: UUID,
+    ) -> dict[str, Any]:
+        """Remove only this saved face's reference from future matching. The photo and tag remain. Reuse requestId on retry."""
+        return store.reference(
+            actor(ctx),
+            ctx.request_context.request.state.principal.scopes,
+            str(snapshotId),
+            imageRevision,
+            str(faceId),
+            revision,
+            "remove",
+            ownerApproved,
+            request_id=str(requestId),
         )
 
     return store

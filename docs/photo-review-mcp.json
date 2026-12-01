@@ -91,6 +91,19 @@
   },
   "enroll_face": {
     "properties": {
+      "faceId": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Faceid"
+      },
       "imageRevision": {
         "title": "Imagerevision",
         "type": "string"
@@ -99,10 +112,43 @@
         "title": "Ownerapproved",
         "type": "boolean"
       },
+      "ownerLabel": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Ownerlabel"
+      },
       "personObservationId": {
-        "format": "uuid",
-        "title": "Personobservationid",
-        "type": "string"
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Personobservationid"
+      },
+      "requestId": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Requestid"
       },
       "revision": {
         "title": "Revision",
@@ -121,7 +167,6 @@
     "required": [
       "snapshotId",
       "imageRevision",
-      "personObservationId",
       "revision",
       "ownerApproved",
       "subjectOptedIn"
@@ -349,6 +394,47 @@
       "snapshotId"
     ],
     "title": "previewArguments",
+    "type": "object"
+  },
+  "remove_face_reference": {
+    "properties": {
+      "faceId": {
+        "format": "uuid",
+        "title": "Faceid",
+        "type": "string"
+      },
+      "imageRevision": {
+        "title": "Imagerevision",
+        "type": "string"
+      },
+      "ownerApproved": {
+        "title": "Ownerapproved",
+        "type": "boolean"
+      },
+      "requestId": {
+        "format": "uuid",
+        "title": "Requestid",
+        "type": "string"
+      },
+      "revision": {
+        "title": "Revision",
+        "type": "integer"
+      },
+      "snapshotId": {
+        "format": "uuid",
+        "title": "Snapshotid",
+        "type": "string"
+      }
+    },
+    "required": [
+      "snapshotId",
+      "imageRevision",
+      "faceId",
+      "revision",
+      "ownerApproved",
+      "requestId"
+    ],
+    "title": "remove_referenceArguments",
     "type": "object"
   },
   "review_photo": {

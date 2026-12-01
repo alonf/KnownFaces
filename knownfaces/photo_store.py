@@ -36,6 +36,13 @@ CREATE TABLE IF NOT EXISTS ring_faces (
 CREATE TABLE IF NOT EXISTS ring_refs (
  face TEXT PRIMARY KEY, person TEXT NOT NULL REFERENCES people ON DELETE CASCADE,
  sample TEXT NOT NULL REFERENCES samples ON DELETE CASCADE, owner TEXT NOT NULL, approved TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS photo_reference_requests (
+ snapshot TEXT NOT NULL REFERENCES ring_photos ON DELETE CASCADE, request_id TEXT NOT NULL,
+ fingerprint TEXT NOT NULL, PRIMARY KEY(snapshot,request_id));
+CREATE TABLE IF NOT EXISTS photo_reference_people (
+ person TEXT PRIMARY KEY REFERENCES people ON DELETE CASCADE, owner TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS photo_reference_consent (
+ face TEXT PRIMARY KEY REFERENCES ring_refs ON DELETE CASCADE, confirmed_name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ring_sightings (
  snapshot TEXT NOT NULL REFERENCES ring_photos ON DELETE CASCADE,
  person TEXT NOT NULL REFERENCES people ON DELETE CASCADE, PRIMARY KEY(snapshot,person));
@@ -226,6 +233,14 @@ def view(photo, review, db):
             stack.pop()
         else:
             stack.append(row)
+    references = {
+        r["face"]: dict(personId=r["person"], name=r["full_name"])
+        for r in db.execute(
+            """SELECT r.face,r.person,p.full_name FROM ring_refs r
+            JOIN ring_faces f ON f.id=r.face JOIN people p ON p.id=r.person WHERE f.snapshot=?""",
+            (photo["id"],),
+        )
+    }
     dismissed = []
     linked = {}
     for item in targets:
@@ -251,6 +266,7 @@ def view(photo, review, db):
                 # (or a label edit, including a clear) changes the owner's assertion.
                 if decision["action"] == "label" or decision["name"] is not None:
                     name, person = decision["name"], decision["person"]
+        item["reference"] = references.get(item.get("faceId"))
         item["ownerLabel"] = name
         match = item.get("modelMatch")
         if name:
@@ -267,7 +283,13 @@ def view(photo, review, db):
             )
         if hidden:
             dismissed.append(
-                dict(targetId=key, revision=item["revision"], box=item["box"])
+                dict(
+                    targetId=key,
+                    revision=item["revision"],
+                    box=item["box"],
+                    faceId=item.get("faceId"),
+                    reference=item["reference"],
+                )
             )
         if item.get("faceId") and item.get("personObservationId"):
             linked[item["faceId"]] = item
@@ -287,6 +309,7 @@ def view(photo, review, db):
                         "ownerLabel",
                         "modelMatch",
                         "modelResult",
+                        "reference",
                         "revision",
                     )
                 }
@@ -810,59 +833,184 @@ class PhotoStore(Store):
         revision,
         name,
         approved,
-        enroll=False,
-        consent=False,
         request_id=None,
     ):
-        if not enroll:
-            return self.edit(
-                actor,
-                sid,
-                digest,
-                target,
-                revision,
-                "label",
-                approved,
-                name=name,
-                box=box,
-                request_id=request_id,
+        return self.edit(
+            actor,
+            sid,
+            digest,
+            target,
+            revision,
+            "label",
+            approved,
+            name=name,
+            box=box,
+            request_id=request_id,
+        )
+
+    def named_people(self, db, name):
+        return db.execute(
+            """SELECT id FROM people WHERE full_name=? AND
+            (id IN (SELECT person FROM ring_refs WHERE owner=?)
+             OR id IN (SELECT person FROM photo_reference_people WHERE owner=?)
+             OR id IN (SELECT value FROM json_each(?))) LIMIT 2""",
+            (
+                name,
+                owner_id(self.policy),
+                owner_id(self.policy),
+                json.dumps([str(v) for v in self.policy.subjects.values()]),
+            ),
+        ).fetchall()
+
+    def save_reference_sample(self, db, actor, sid, fid, active, confirmed):
+        if active:
+            if active["name"] != confirmed:
+                raise Conflict(
+                    "Remove the existing reference before changing its identity"
+                )
+            return active["personId"]
+        ids = self.named_people(db, confirmed)
+        if len(ids) > 1:
+            raise Conflict("Multiple library identities have that name")
+        person = ids[0][0] if ids else uid()
+        if not ids:
+            db.execute("INSERT INTO people VALUES(?,?)", (person, confirmed))
+        sample = self.add_sample(db, person, None, self.face(db, sid, fid), 2)
+        db.execute(
+            "INSERT INTO ring_refs VALUES(?,?,?,?,?)",
+            (fid, person, sample, actor, timestamp()),
+        )
+        db.execute("INSERT INTO photo_reference_consent VALUES(?,?)", (fid, confirmed))
+        return person
+
+    def reference(
+        self,
+        actor,
+        scopes,
+        sid,
+        digest,
+        target,
+        revision,
+        operation,
+        approved,
+        consent=False,
+        name=None,
+        request_id=None,
+        *,
+        by_face=True,
+    ):
+        required = {"knownfaces.enroll"}
+        if name is not None:
+            required.add("knownfaces.label")
+        if not required.issubset(self.policy.enabled_scopes & set(scopes)):
+            raise PermissionError("Reference permission required")
+        if approved is not True or operation not in ("add", "remove"):
+            raise ValueError("Confirm the selected reference operation")
+        if operation == "add" and consent is not True:
+            raise ValueError("Record the subject's opt-in before enrollment")
+        if operation == "remove" and (consent or name is not None):
+            raise ValueError(
+                "Removal requires only the selected reference and owner approval"
             )
-        if not approved or not consent:
-            raise ValueError("Explicit approval and opt-in required")
+        if name is not None:
+            name = label(name)
+        fingerprint = hashlib.sha256(
+            json.dumps([digest, target, by_face, revision, operation, name]).encode()
+        ).hexdigest()
+        # Older MCP clients identify a retry by its complete revision-bound intent.
+        request_id = request_id or fingerprint
         with self.connection(write=True) as db:
             row = authorize_row(db, self.policy, actor, sid)
             record = view(row, self.policy.photo_review, db)
-            item = next(
-                (p for p in record["people"] if p["personObservationId"] == target),
-                None,
+            if digest != record["imageRevision"]:
+                raise Conflict("Image revision changed")
+            prior = db.execute(
+                "SELECT fingerprint FROM photo_reference_requests WHERE snapshot=? AND request_id=?",
+                (sid, request_id),
+            ).fetchone()
+            if prior:
+                if prior[0] != fingerprint:
+                    raise Conflict("Request ID already used for another operation")
+                return record
+
+            # A clearly linked face shares its person's revision and label journal.
+            visible = record["people"] + [
+                f for f in record["faces"] if not f["personObservationId"]
+            ]
+            candidates = visible + (
+                record["dismissed"] if operation == "remove" else []
             )
-            if not item:
-                raise Missing("Observation unavailable")
-            if record["imageRevision"] != digest or item["revision"] != revision:
-                raise Conflict("Refresh the observation before enrolling")
+            selector = "faceId" if by_face else "personObservationId"
+            item = next((i for i in candidates if i.get(selector) == target), None)
+            if not target or not item:
+                raise Missing("Select the exact observation")
+            if revision != item["revision"]:
+                raise Conflict("Refresh the observation before changing its reference")
             fid = item["faceId"]
-            if not fid or not item["ownerLabel"]:
-                raise ValueError("Select a labeled observation with a usable face")
-            if db.execute("SELECT 1 FROM ring_refs WHERE face=?", (fid,)).fetchone():
-                raise Conflict("Face already enrolled")
-            pid = uid()
-            db.execute("INSERT INTO people VALUES(?,?)", (pid, item["ownerLabel"]))
-            sample = self.add_sample(db, pid, None, self.face(db, sid, fid), 2)
+            if not fid:
+                raise ValueError("This region has no usable face. Save a tag only.")
+            key = item.get("personObservationId") or item.get("targetId") or fid
+            active = item["reference"]
+            if operation == "add":
+                confirmed = name or item["ownerLabel"]
+                if not confirmed:
+                    raise ValueError("Confirm a name for this face")
+                person = self.save_reference_sample(
+                    db, actor, sid, fid, active, confirmed
+                )
+                if name is not None and name != item["ownerLabel"]:
+                    revision += 1
+                    self.record_edit(
+                        db,
+                        actor,
+                        sid,
+                        key,
+                        revision,
+                        "label",
+                        fingerprint,
+                        name=name,
+                        person=person,
+                    )
+            elif active:
+                sample = one(
+                    db,
+                    "SELECT sample FROM ring_refs WHERE face=? AND owner=?",
+                    (fid, actor),
+                )[0]
+                # Keep this owner-confirmed identity available for subsequent
+                # enrollment even when this was its last reference sample.
+                db.execute(
+                    "INSERT OR IGNORE INTO photo_reference_people VALUES(?,?)",
+                    (active["personId"], actor),
+                )
+                db.execute("DELETE FROM samples WHERE id=?", (sample,))
+                db.execute("UPDATE metadata SET gallery_revision=gallery_revision+1")
+
+            if (operation == "add") != bool(active):
+                # Keep reference edits out of the tag/correction undo stack.
+                column = "face_results" if key == fid else "observations"
+                raw = json.loads(row[column])
+                id_field = "faceId" if key == fid else "personObservationId"
+                next(i for i in raw if i[id_field] == key)["revision"] += 1
+                db.execute(
+                    f"UPDATE ring_photos SET {column}=? WHERE id=?",
+                    (json.dumps(raw), sid),
+                )
+                db.execute(
+                    "INSERT INTO ring_changes VALUES(?,?,?,?,?,?,1,?)",
+                    (
+                        sid,
+                        key,
+                        actor,
+                        timestamp(),
+                        "enroll" if operation == "add" else "remove_reference",
+                        revision + 1,
+                        int(consent),
+                    ),
+                )
             db.execute(
-                "INSERT INTO ring_refs VALUES(?,?,?,?,?)",
-                (fid, pid, sample, actor, timestamp()),
-            )
-            people = json.loads(row["observations"])
-            next(p for p in people if p["personObservationId"] == target)[
-                "revision"
-            ] += 1
-            db.execute(
-                "UPDATE ring_photos SET observations=? WHERE id=?",
-                (json.dumps(people), sid),
-            )
-            db.execute(
-                "INSERT INTO ring_changes VALUES(?,?,?,?,?,?,1,1)",
-                (sid, target, actor, timestamp(), "enroll", revision + 1),
+                "INSERT INTO photo_reference_requests VALUES(?,?,?)",
+                (sid, request_id, fingerprint),
             )
             return self.finish(db, actor, sid)
 
@@ -962,22 +1110,46 @@ class PhotoStore(Store):
                 raise Conflict("No correction to undo")
             person = None
             if name:
-                allowed = [str(v) for v in self.policy.subjects.values()]
-                ids = db.execute(
-                    """SELECT id FROM people WHERE full_name=? AND
-                    (id IN (SELECT person FROM ring_refs) OR id IN (SELECT value FROM json_each(?))) LIMIT 2""",
-                    (name, json.dumps(allowed)),
-                ).fetchall()
+                ids = self.named_people(db, name)
                 if len(ids) == 1:
                     person = ids[0][0]
                 if action == "reject" and person == candidate:
                     raise ValueError("Replacement is the rejected identity")
-            db.execute(
-                "INSERT INTO photo_edits VALUES(?,?,?,?,?,?,?,?)",
-                (sid, target, request_id, fingerprint, action, candidate, name, person),
-            )
-            db.execute(
-                "INSERT INTO ring_changes VALUES(?,?,?,?,?,?,1,0)",
-                (sid, target, actor, timestamp(), action, revision + 1),
+            self.record_edit(
+                db,
+                actor,
+                sid,
+                target,
+                revision + 1,
+                action,
+                fingerprint,
+                name=name,
+                person=person,
+                candidate=candidate,
+                request_id=request_id,
             )
             return self.finish(db, actor, sid)
+
+    @staticmethod
+    def record_edit(
+        db,
+        actor,
+        sid,
+        target,
+        revision,
+        action,
+        fingerprint,
+        *,
+        name=None,
+        person=None,
+        candidate=None,
+        request_id=None,
+    ):
+        db.execute(
+            "INSERT INTO photo_edits VALUES(?,?,?,?,?,?,?,?)",
+            (sid, target, request_id, fingerprint, action, candidate, name, person),
+        )
+        db.execute(
+            "INSERT INTO ring_changes VALUES(?,?,?,?,?,?,1,0)",
+            (sid, target, actor, timestamp(), action, revision),
+        )

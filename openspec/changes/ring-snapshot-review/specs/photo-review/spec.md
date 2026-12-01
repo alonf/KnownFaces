@@ -99,3 +99,16 @@ The existing app SHALL present authorized, paginated Needs review and Recent pho
 - **WHEN** the owner loads another page of Recent or Needs review after the last photo on the preceding page expires or is revoked
 - **THEN** the collection continues in descending capture time and snapshot ID order and applies current access and retention rules to the returned photos
 - **AND** the service rejects an invalid cursor or one issued for another owner or collection, and the browser offers to reload the collection from the beginning
+
+### Requirement: Consented references from saved photo review
+The owner SHALL be able to tag a selected observation, enroll its saved usable face, or remove its reference through browser review and MCP. Enrollment SHALL record subject opt-in and explicit owner approval for the exact face. Saving a tag together with a reference SHALL require both permissions and commit atomically.
+
+#### Scenario: A second photograph of the same consenting subject
+- **WHEN** the owner tags a selected person in a saved group photo and subsequently elects to enroll that face
+- **THEN** a different photo can match against that reference, and retrying enrollment creates no additional reference
+- **AND** removing the reference excludes its sample from future comparisons and preserves both photos and the manual tag
+
+#### Scenario: Body-only or ambiguous target
+- **WHEN** the selected observation lacks a usable face
+- **THEN** the owner can save a tag and the service rejects enrollment
+- **AND** independently selectable unlinked faces require explicit selection

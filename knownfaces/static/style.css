@@ -468,3 +468,18 @@ body:not(.remote-review):not(.local-review) .review-back {
 .local-review #directory > :not(#photo-review):not(#review-home) {
   display: none;
 }
+
+#reference-controls {
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid #d8ded8;
+}
+#reference-state { margin: 0 0 0.5rem; }
+#reference-consent {
+  display: flex;
+  gap: 0.6rem;
+  align-items: baseline;
+  margin-bottom: 0.7rem;
+}
+#reference-consent input { flex: none; width: auto; }
+#review-grid article > button { margin-top: 0.4rem; }

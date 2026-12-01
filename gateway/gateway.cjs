@@ -21,12 +21,12 @@ function headersFor(message, allowed) {
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const reviewCursor = 'v1_[A-Za-z0-9_-]{107}';
 const browserPath = new RegExp('^(?:/photos(?:/(?:auth|config|'+uuid+'))?|/static/(?:app\\.js|review-auth\\.js|msal-browser\\.min\\.js|style\\.css)|/v1/photo-review/(?:'+uuid+'(?:/preview)?|pages/(?:recent|needs-review)(?:/(?:'+uuid+'|'+reviewCursor+'))?))$');
-const labelPath = new RegExp('^/v1/photo-review/'+uuid+'/(?:label|correct)$');
+const reviewWritePath = new RegExp('^/v1/photo-review/'+uuid+'/(?:label|correct|reference)$');
 function gateway(host, active, connect = http.request, reviewEnabled = false) {
   return http.createServer((req, res) => {
     res.setHeader('cache-control', 'no-store');
-    const labelWrite = reviewEnabled && req.method === 'POST' && labelPath.test(req.url);
-    const browser = labelWrite || (reviewEnabled && req.method === 'GET' && browserPath.test(req.url));
+    const reviewWrite = reviewEnabled && req.method === 'POST' && reviewWritePath.test(req.url);
+    const browser = reviewWrite || (reviewEnabled && req.method === 'GET' && browserPath.test(req.url));
     if (browser) {
       res.setHeader('referrer-policy','no-referrer');
       res.setHeader('x-content-type-options','nosniff');
@@ -40,7 +40,7 @@ function gateway(host, active, connect = http.request, reviewEnabled = false) {
     // Use a DNS name so App Service can select the Hybrid Connection. No input selects the target.
     const forwarded = browser ? {} : headersFor(req, requestHeaders);
     if (browser && req.url.startsWith('/v1/photo-review/')) {
-      for (const key of labelWrite ? ['authorization','content-type','origin'] : ['authorization']) {
+      for (const key of reviewWrite ? ['authorization','content-type','origin'] : ['authorization']) {
         if (req.headers[key]) forwarded[key] = req.headers[key];
       }
     }

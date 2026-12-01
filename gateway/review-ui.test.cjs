@@ -19,7 +19,7 @@ async function run(pathname, loggedIn, callback, edit = false) {
   }
   const ctx = {window, msal:{PublicClientApplication:Auth},location:{pathname,origin:'https://fixture.invalid',replace:path=>calls.push(['return',path])},
     document:{querySelector:()=>({})}, el:id=>elements[id] ??= {}, URL:{createObjectURL:()=>'blob:test',revokeObjectURL(){}},
-    message:()=>{},showPhoto:(_, image, callback)=>{save=callback; calls.push(['display',image]);},
+    reviewWritePath:()=>"/label",message:()=>{},showPhoto:(_, image, callback)=>{save=callback; calls.push(['display',image]);},
     fetch:async(path,opts)=>{
       calls.push(['fetch',path,opts.headers?.Authorization,opts.cache]);
       return {ok:true,json:async()=>({scope,labelScope:edit ? 'api://fixture/knownfaces.label' : null}),blob:async()=>({})};

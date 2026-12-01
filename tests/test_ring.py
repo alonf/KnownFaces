@@ -1457,3 +1457,341 @@ def test_review_cursor_survives_withdrawn_anchor(flow, section, removed, uuid_pa
             assert (
                 invoke.http.get(url + "/" + invalid, headers=headers).status_code == 422
             )
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_saved_reference_lifecycle_across_browser_and_mcp(flow):
+    """A distinct green-only image probes the selected second face in a two-person photo."""
+    from uuid import uuid4
+    from concurrent.futures import ThreadPoolExecutor
+
+    invoke, _, store, path = flow
+    source = invoke("submit_photo", upload("two"))
+    probe = invoke(
+        "submit_photo",
+        upload("other-event")
+        | {"imageBase64": base64.b64encode(photo((15, 245, 26))).decode()},
+    )
+    sid = source["snapshotId"]
+    selected = source["people"][1]
+    face = selected["faceId"]
+    other = source["people"][0]
+    policy = RemotePolicy.load(path)
+    root = "/v1/photo-review/" + sid
+    view, enroll, tag = "knownfaces.photo.view", "knownfaces.enroll", "knownfaces.label"
+
+    def post(payload, scopes):
+        return invoke.http.post(
+            root + "/reference",
+            json=payload,
+            headers={
+                "Authorization": "Bearer "
+                + invoke.token(scopes, azp=str(policy.photo_review.browser_client_id))
+            },
+        )
+
+    def compare():
+        return invoke("analyze_photo", {"snapshotId": probe["snapshotId"]})["faces"][0]
+
+    def counts():
+        with store.connection() as db:
+            return tuple(
+                db.execute("SELECT count(*) FROM " + table).fetchone()[0]
+                for table in ("ring_refs", "samples", "photo_reference_consent")
+            )
+
+    def originals():
+        with store.connection() as db:
+            return {
+                r[0]: bytes(r[1])
+                for r in db.execute("SELECT id,original FROM ring_photos")
+            }
+
+    saved_bytes = originals()
+    assert len(set(saved_bytes.values())) == 2
+    base = dict(
+        imageRevision=source["imageRevision"],
+        faceId=face,
+        revision=0,
+        ownerApproved=True,
+        subjectOptedIn=True,
+        referenceAction="add",
+        requestId=str(uuid4()),
+    )
+    assert post(base, view + " " + enroll).status_code == 422  # no confirmed tag
+    assert (
+        post(
+            base | {"faceId": selected["personObservationId"]}, view + " " + enroll
+        ).status_code
+        == 404
+    )
+    label_args = dict(
+        snapshotId=sid,
+        imageRevision=source["imageRevision"],
+        revision=0,
+        ownerLabel="Fixture Pat",
+        ownerApproved=True,
+        personObservationId=selected["personObservationId"],
+    )
+    tagged = invoke("label_person", label_args)
+    assert (
+        tagged["people"][1]["reference"] is None
+        and compare()["modelResult"] == "no_match"
+    )
+    assert counts() == (0, 0, 0)
+    add = base | dict(revision=tagged["people"][1]["revision"])
+    for scopes, changes, denied in [
+        (view, {}, 403),
+        (view + " " + tag, {}, 403),
+        (view + " " + enroll, {"ownerLabel": "Another name"}, 403),
+        (view + " " + enroll, {"subjectOptedIn": False}, 422),
+        (view + " " + enroll, {"ownerApproved": False}, 422),
+        (view + " " + enroll, {"revision": 0}, 409),
+    ]:
+        assert post(add | changes, scopes).status_code == denied
+    assert counts() == (0, 0, 0)
+    with ThreadPoolExecutor(2) as workers:
+        results = list(workers.map(lambda _: post(add, view + " " + enroll), range(2)))
+    assert [r.status_code for r in results] == [200, 200]
+    record = results[0].json()
+    reference = record["people"][1]["reference"]
+    assert reference["name"] == "Fixture Pat"
+    assert record["people"][0] == other and counts() == (1, 1, 1)
+    assert compare()["modelMatch"]["personId"] == reference["personId"]
+    # Correcting a tag cannot silently transfer an enrolled sample.
+    assert (
+        post(
+            add
+            | dict(
+                ownerLabel="Fixture Sam",
+                requestId=str(uuid4()),
+                revision=record["people"][1]["revision"],
+            ),
+            " ".join([view, enroll, tag]),
+        ).status_code
+        == 409
+    )
+    assert counts() == (1, 1, 1)
+    # A genuine model match on the other photo is still not a confirmed tag.
+    model_face = compare()
+    assert "error" in invoke(
+        "enroll_face",
+        dict(
+            snapshotId=probe["snapshotId"],
+            imageRevision=probe["imageRevision"],
+            faceId=model_face["faceId"],
+            revision=model_face["revision"],
+            subjectOptedIn=True,
+            ownerApproved=True,
+        ),
+    )
+    remove = dict(
+        snapshotId=sid,
+        imageRevision=add["imageRevision"],
+        faceId=face,
+        revision=record["people"][1]["revision"],
+        requestId=str(uuid4()),
+        ownerApproved=True,
+    )
+    assert "error" in invoke("remove_face_reference", remove, tag)
+    removed = invoke("remove_face_reference", remove, enroll)
+    assert (
+        removed["people"][1]["reference"] is None
+        and removed["people"][1]["ownerLabel"] == "Fixture Pat"
+    )
+    assert removed["people"][0] == other and compare()["modelResult"] == "no_match"
+    assert invoke("remove_face_reference", remove, enroll) == removed
+    assert (
+        post(add, view + " " + enroll).json()["people"] == removed["people"]
+    )  # late retry cannot resurrect
+    assert counts() == (0, 0, 0) and originals() == saved_bytes
+    with store.connection() as db:
+        audit = db.execute(
+            "SELECT operation,owner_approved,subject_opted_in FROM ring_changes WHERE snapshot=? ORDER BY rowid",
+            (sid,),
+        )
+        assert [tuple(r) for r in audit] == [
+            ("label", 1, 0),
+            ("enroll", 1, 1),
+            ("remove_reference", 1, 0),
+        ]
+
+    # An explicit new approval after removal reuses the same library identity.
+    fresh = add | dict(
+        revision=removed["people"][1]["revision"], requestId=str(uuid4())
+    )
+    assert (
+        post(fresh, view + " " + enroll).json()["people"][1]["reference"] == reference
+    )
+
+
+def test_combined_saved_reference_requires_both_grants_and_exact_face(
+    flow, monkeypatch
+):
+    from uuid import uuid4
+
+    invoke, _, store, _ = flow
+    # Both overlapping bodies contain the face. Only selecting the face itself can enroll it.
+    monkeypatch.setattr(
+        photo_store, "body_boxes", lambda im: [[0, 0, 95, 120], [5, 5, 100, 140]]
+    )
+    source = invoke("submit_photo", upload("face"))
+    sid = source["snapshotId"]
+    f = source["faces"][0]
+    assert not f["personObservationId"] and all(
+        not p["faceId"] for p in source["people"]
+    )
+    args = dict(
+        snapshotId=sid,
+        imageRevision=source["imageRevision"],
+        faceId=f["faceId"],
+        revision=0,
+        ownerLabel="Fixture Riley",
+        ownerApproved=True,
+        subjectOptedIn=True,
+        requestId=str(uuid4()),
+    )
+    for scope in ("knownfaces.enroll", "knownfaces.label"):
+        assert "error" in invoke("enroll_face", args, scope)
+    for p in source["people"]:
+        body = args.copy()
+        del body["faceId"]
+        assert "error" in invoke(
+            "enroll_face", body | {"personObservationId": p["personObservationId"]}
+        )
+    record = invoke("enroll_face", args)
+    assert (
+        record["people"] == source["people"]
+        and record["faces"][0]["ownerLabel"] == "Fixture Riley"
+    )
+    ref = record["faces"][0]["reference"]
+    assert invoke("enroll_face", args) == record
+    assert "error" in invoke("enroll_face", args | {"ownerLabel": "Someone else"})
+    second = invoke("submit_photo", upload("two"))
+    other = second["faces"][0]
+    assert other["modelMatch"]["personId"] == ref["personId"]
+    again = invoke(
+        "enroll_face",
+        args
+        | dict(
+            snapshotId=second["snapshotId"],
+            imageRevision=second["imageRevision"],
+            faceId=other["faceId"],
+            revision=other["revision"],
+            requestId=str(uuid4()),
+        ),
+    )
+    assert again["faces"][0]["reference"] == ref
+    invoke(
+        "remove_face_reference",
+        dict(
+            snapshotId=sid,
+            imageRevision=source["imageRevision"],
+            faceId=f["faceId"],
+            revision=record["faces"][0]["revision"],
+            requestId=str(uuid4()),
+            ownerApproved=True,
+        ),
+    )
+    with store.connection() as db:
+        assert (
+            db.execute(
+                "SELECT count(*) FROM ring_refs WHERE person=?", (ref["personId"],)
+            ).fetchone()[0]
+            == 1
+        )
+
+
+def test_reference_ambiguity_and_failed_combined_save_are_atomic(flow):
+    from uuid import uuid4
+
+    invoke, _, store, policy_file = flow
+    owner = photo_store.owner_id(RemotePolicy.load(policy_file))
+    saved = invoke("submit_photo", upload("face"))
+    selected = saved["faces"][0]
+    args = dict(
+        snapshotId=saved["snapshotId"],
+        imageRevision=saved["imageRevision"],
+        faceId=selected["faceId"],
+        revision=selected["revision"],
+        ownerLabel="Fixture duplicate",
+        ownerApproved=True,
+        subjectOptedIn=True,
+        requestId=str(uuid4()),
+    )
+    with store.connection(write=True) as db:
+        for _ in range(2):
+            pid = str(uuid4())
+            db.execute("INSERT INTO people VALUES(?,?)", (pid, args["ownerLabel"]))
+            db.execute("INSERT INTO photo_reference_people VALUES(?,?)", (pid, owner))
+    assert "error" in invoke("enroll_face", args)
+    with store.connection(write=True) as db:
+        db.execute(
+            "CREATE TRIGGER fail_tag BEFORE INSERT ON photo_edits BEGIN SELECT RAISE(ABORT,'synthetic failure'); END"
+        )
+    assert "error" in invoke("enroll_face", args | dict(ownerLabel="Fixture unique"))
+    unchanged = invoke("review_photo", {"snapshotId": saved["snapshotId"]})
+    assert (
+        unchanged["people"] == saved["people"] and unchanged["faces"] == saved["faces"]
+    )
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM people").fetchone()[0] == 2
+        for table in (
+            "ring_refs",
+            "samples",
+            "photo_reference_consent",
+            "photo_reference_requests",
+            "ring_changes",
+        ):
+            assert db.execute("SELECT count(*) FROM " + table).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_browser_reference_grant_policy_owner_and_snapshot(flow):
+    from uuid import UUID, uuid4
+
+    invoke, _, store, path = flow
+    policy = RemotePolicy.load(path)
+    saved = invoke("submit_photo", upload("face"))
+    sid = saved["snapshotId"]
+    url = "/v1/photo-review/" + sid + "/reference"
+    edit = dict(
+        imageRevision=saved["imageRevision"],
+        faceId=saved["faces"][0]["faceId"],
+        revision=0,
+        referenceAction="add",
+        ownerLabel="Fixture",
+        ownerApproved=True,
+        subjectOptedIn=True,
+        requestId=str(uuid4()),
+    )
+
+    def auth(**claims):
+        return {
+            "Authorization": "Bearer "
+            + invoke.token(
+                "knownfaces.photo.view knownfaces.label knownfaces.enroll",
+                **({"azp": str(policy.photo_review.browser_client_id)} | claims),
+            )
+        }
+
+    for headers, status in [
+        ({}, 401),
+        (auth(oid=str(uuid4())), 401),
+        (auth(azp=str(policy.connector_id)), 401),
+        (auth() | {"Origin": "https://foreign.invalid"}, 403),
+    ]:
+        assert invoke.http.post(url, headers=headers, json=edit).status_code == status
+    for change, expected in [
+        ({"permissions": {"label"}}, 403),
+        ({"revoked_snapshots": {UUID(sid)}}, 404),
+    ]:
+        altered = policy.model_copy(
+            update={"photo_review": policy.photo_review.model_copy(update=change)}
+        )
+        with TestClient(
+            build_remote(altered, store, invoke.verifier), base_url=policy.resource[:-4]
+        ) as client:
+            assert client.post(url, headers=auth(), json=edit).status_code == expected
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM ring_refs").fetchone()[0] == 0

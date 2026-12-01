@@ -22,7 +22,7 @@ from .store import Conflict, Missing, Store, one
 from .vision import MAX_BYTES, Vision
 from .remote_policy import RemotePolicy
 from .photo_store import PhotoStore, owner_id, retention_loop
-from .browser import write_review
+from .browser import write_review, review_capabilities
 
 
 class Name(BaseModel):
@@ -161,7 +161,7 @@ def create_app(directory=None, vision=None):
         photos = current_review()
         return dict(
             photos.read(owner_id(photos.policy), sid),
-            canLabel="label" in photos.policy.photo_review.permissions,
+            **review_capabilities(photos, photos.policy.enabled_scopes),
         )
 
     @app.get("/v1/photo-review/{sid:uuid}/preview")
@@ -172,13 +172,17 @@ def create_app(directory=None, vision=None):
             media_type="image/jpeg",
         )
 
+    @app.post("/v1/photo-review/{sid:uuid}/reference")
     @app.post("/v1/photo-review/{sid:uuid}/correct")
     @app.post("/v1/photo-review/{sid:uuid}/label")
     async def local_review_write(sid: UUID, request: Request):
         photos = await run_in_threadpool(current_review)
-        if "label" not in photos.policy.photo_review.permissions:
+        required = "enroll" if request.url.path.endswith("/reference") else "label"
+        if required not in photos.policy.photo_review.permissions:
             return Response(status_code=403)
-        return await write_review(photos, owner_id(photos.policy), sid, request)
+        return await write_review(
+            photos, owner_id(photos.policy), sid, request, photos.policy.enabled_scopes
+        )
 
     @app.post("/login")
     def login(payload: Login, request: Request):

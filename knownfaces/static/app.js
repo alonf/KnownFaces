@@ -73,6 +73,10 @@ const resultNames = {
   pending: "Recognition pending",
   failed: "Recognition unavailable",
 };
+function reviewWritePath(selection) {
+  if (selection.referenceAction) return "/reference";
+  return selection.action ? "/correct" : "/label";
+}
 function showPhoto(review, previewUrl, saveLabel) {
   const items = [
     ...review.people,
@@ -114,6 +118,85 @@ function showPhoto(review, previewUrl, saveLabel) {
   let selected = null;
   const actions = el("photo-actions");
   actions.hidden = true;
+  const reference = el("reference-controls"),
+    add = el("use-reference"),
+    remove = el("remove-reference"),
+    consent = el("reference-opt-in");
+  const canEnroll = review.canEnroll && typeof saveLabel === "function";
+  reference.hidden = true;
+  let referenceBusy = false;
+  const referenceRequests = new Map();
+  function referenceState() {
+    const name = editable ? input.value.trim() : selected?.ownerLabel;
+    const active = selected?.reference;
+    reference.hidden = !target;
+    el("reference-state").textContent = active
+      ? "Reference for " + active.name
+      : !selected?.faceId
+        ? review.status === "pending"
+          ? "Face analysis is pending. You can tag this region now."
+          : "This region has no usable saved face. You can still tag it."
+        : canEnroll
+          ? "Use this face only with the person's opt-in."
+          : "Reference access is required to use this face.";
+    add.hidden = !canEnroll || !selected?.faceId || Boolean(active);
+    remove.hidden = !canEnroll || !active;
+    el("reference-consent").hidden = add.hidden;
+    add.textContent =
+      name && name === selected?.ownerLabel
+        ? "Use as reference"
+        : "Save tag and use face as reference";
+    add.disabled = referenceBusy || !name || !consent.checked;
+    remove.disabled = referenceBusy;
+  }
+  consent.onchange = referenceState;
+  input.oninput = () => {
+    consent.checked = false;
+    referenceState();
+  };
+  async function saveReference(operation, item, name) {
+    if (referenceBusy || !item?.faceId || !canEnroll) return;
+    const adding = operation === "add";
+    if (adding && (!consent.checked || !name)) return;
+    referenceBusy = true;
+    referenceState();
+    try {
+      const intent = JSON.stringify([
+        operation,
+        item.faceId,
+        item.revision,
+        name,
+      ]);
+      if (!referenceRequests.has(intent))
+        referenceRequests.set(intent, crypto.randomUUID());
+      await saveLabel({
+        referenceAction: operation,
+        faceId: item.faceId,
+        revision: item.revision,
+        imageRevision: review.imageRevision,
+        ownerApproved: true,
+        subjectOptedIn: adding,
+        ...(adding && name !== item.ownerLabel ? { ownerLabel: name } : {}),
+        requestId: referenceRequests.get(intent),
+      });
+      message(
+        adding
+          ? "Face reference saved."
+          : "Face reference removed. The photo and tag are retained.",
+      );
+    } finally {
+      referenceBusy = false;
+      if (selected === item && !reference.hidden) referenceState();
+    }
+  }
+  add.onclick = run(() =>
+    saveReference(
+      "add",
+      selected,
+      editable ? input.value.trim() : selected?.ownerLabel,
+    ),
+  );
+  remove.onclick = run(() => saveReference("remove", selected));
   function choose(key, box, label, item = null) {
     selected = item;
     actions.hidden = !editable || !item;
@@ -126,6 +209,8 @@ function showPhoto(review, previewUrl, saveLabel) {
     target = key;
     mark(box);
     input.value = label || "";
+    consent.checked = false;
+    referenceState();
     input.disabled = submit.disabled = !editable;
     hint.textContent =
       "Enter a name to confirm it. For a wrong match, a replacement name is optional.";
@@ -203,7 +288,7 @@ function showPhoto(review, previewUrl, saveLabel) {
     el("photo-hint").textContent =
       action === "undo" ? "Correction undone." : "Correction saved.";
   }
-  if (editable && review.dismissed?.length) {
+  if ((editable || canEnroll) && review.dismissed?.length) {
     const details = document.createElement("details");
     details.append(
       text("summary", "Dismissed observations · " + review.dismissed.length),
@@ -215,7 +300,19 @@ function showPhoto(review, previewUrl, saveLabel) {
       );
       undo.type = "button";
       undo.onclick = run(() => correct("undo", p.targetId, p.revision));
-      details.append(undo);
+      if (editable) details.append(undo);
+      if (canEnroll && p.reference) {
+        const drop = text(
+          "button",
+          "Remove reference for " +
+            p.reference.name +
+            " at " +
+            p.box.slice(0, 2).join(", "),
+        );
+        drop.type = "button";
+        drop.onclick = run(() => saveReference("remove", p));
+        details.append(drop);
+      }
     });
     hidden.append(details);
   }
@@ -226,7 +323,8 @@ function showPhoto(review, previewUrl, saveLabel) {
       ["undo-target", "undo"],
     ]) {
       el(id).onclick = run(async () => {
-        if (!selected || (action === "reject" && selected.result !== "match")) return;
+        if (!selected || (action === "reject" && selected.result !== "match"))
+          return;
         const extra =
           action === "reject"
             ? { candidateId: selected.modelMatch.personId }
@@ -276,6 +374,8 @@ function showPhoto(review, previewUrl, saveLabel) {
     const enable = !overlay.classList.contains("drawing");
     drawing(enable);
     start = pointer = target = selected = null;
+    consent.checked = false;
+    reference.hidden = true;
     actions.hidden = true;
     selection.setAttribute("width", 0);
     input.value = "";
@@ -349,7 +449,7 @@ function showPhoto(review, previewUrl, saveLabel) {
     }
   });
 }
-async function showReviewHome(fetchOptions, local) {
+async function showReviewHome(fetchOptions, local, openSaved) {
   document.title = "Photo review · KnownFaces";
   el("directory").hidden = false;
   el("review-home").hidden = false;
@@ -427,7 +527,18 @@ async function showReviewHome(fetchOptions, local) {
                 (item.needsReview ? "Needs review" : resultNames[item.status]),
             ),
           );
-          grid.append(a);
+          if (section === "needs-review" && openSaved) {
+            const card = document.createElement("article");
+            const select = text("button", "Review people");
+            select.type = "button";
+            select.onclick = run(async () => {
+              await openSaved(item.snapshotId);
+              el("review-home").hidden = true;
+              el("photo-title").focus();
+            });
+            card.append(a, select);
+            grid.append(card);
+          } else grid.append(a);
           const image = await fetch(
             "/v1/photo-review/" + item.snapshotId + "/preview",
             options,
@@ -447,7 +558,9 @@ async function showReviewHome(fetchOptions, local) {
     } finally {
       buttons.forEach((b) => (b.disabled = false));
       loadMore.hidden = !cursor && !reloadRequired;
-      loadMore.textContent = reloadRequired ? "Reload photos" : "Load more photos";
+      loadMore.textContent = reloadRequired
+        ? "Reload photos"
+        : "Load more photos";
       loadMore.disabled = false;
       loading = false;
     }
@@ -458,6 +571,22 @@ async function showReviewHome(fetchOptions, local) {
   el("review-more").onclick = run(() => page(section, Boolean(cursor)));
   await page("needs-review");
 }
+async function openLocalSaved(snapshot) {
+  const url = "/v1/photo-review/" + encodeURIComponent(snapshot);
+  const review = await api(url);
+  signed(true);
+  document.body.classList.add("local-review");
+  function display(record) {
+    showPhoto(record, url + "/preview", async (selection) => {
+      const updated = await api(
+        url + reviewWritePath(selection),
+        json("POST", selection),
+      );
+      display(updated);
+    });
+  }
+  display(review);
+}
 async function list(more = false) {
   if (location.pathname === "/photos") {
     document.body.classList.add("local-review");
@@ -465,24 +594,12 @@ async function list(more = false) {
     return showReviewHome(
       async () => ({ cache: "no-store", credentials: "same-origin" }),
       true,
+      openLocalSaved,
     );
   }
   const snapshot = new URLSearchParams(location.search).get("snapshot");
   if (snapshot && !more) {
-    const url = "/v1/photo-review/" + encodeURIComponent(snapshot);
-    const review = await api(url);
-    signed(true);
-    document.body.classList.add("local-review");
-    function display(record) {
-      showPhoto(record, url + "/preview", async (selection) => {
-        const updated = await api(
-          url + (selection.action ? "/correct" : "/label"),
-          json("POST", selection),
-        );
-        display(updated);
-      });
-    }
-    display(review);
+    await openLocalSaved(snapshot);
     return;
   }
   const query = new URLSearchParams({ cursor: more ? cursor : "" });

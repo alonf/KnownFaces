@@ -274,6 +274,20 @@ def main():
         "--image",
         input=Path("scripts/check_home_review.py").read_bytes(),
     )
+    check(
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--env",
+        "PYTHONPATH=/app",
+        "--mount",
+        f"type=bind,source={Path('tests/native_reference_check.py').resolve()},target=/tmp/native_reference_check.py,readonly",
+        tag,
+        "python",
+        "/tmp/native_reference_check.py",
+    )
     if artifact:
         import hashlib
         import gzip
