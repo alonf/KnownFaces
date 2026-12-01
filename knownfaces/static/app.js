@@ -579,7 +579,8 @@ async function showReviewHome(fetchOptions, local, openSaved) {
   const urls = [],
     listed = [];
   const filters = el("review-filters");
-  let filter = {};
+  let filter = {},
+    pendingFilter = null;
   function matches(item) {
     const names = item.confirmedNames || [];
     const captured = new Date(item.capturedAt);
@@ -748,26 +749,35 @@ async function showReviewHome(fetchOptions, local, openSaved) {
         : "Load more photos";
       loadMore.disabled = false;
       loading = false;
+      if (pendingFilter) {
+        filter = pendingFilter;
+        pendingFilter = null;
+        await page(section);
+      }
     }
   }
   el("review-tabs")
     .querySelectorAll("button")
     .forEach((b) => (b.onclick = run(() => page(b.dataset.section))));
-  filters.onsubmit = run(async () => {
-    if (loading) return;
-    filter = Object.fromEntries(
-      [...new FormData(filters)].map(([k, v]) => [
-        k,
-        v.trim().toLocaleLowerCase(),
-      ]),
-    );
+  async function applyFilter(value) {
+    if (loading) {
+      pendingFilter = value;
+      return;
+    }
+    filter = value;
     await page(section);
-  });
-  filters.onreset = () => {
-    if (loading) return;
-    filter = {};
-    run(() => page(section))();
-  };
+  }
+  filters.onsubmit = run(() =>
+    applyFilter(
+      Object.fromEntries(
+        [...new FormData(filters)].map(([k, v]) => [
+          k,
+          v.trim().toLocaleLowerCase(),
+        ]),
+      ),
+    ),
+  );
+  filters.onreset = () => run(() => applyFilter({}))();
   el("review-more").onclick = run(() => page(section, Boolean(cursor)));
   await page("needs-review");
 }
