@@ -1562,6 +1562,16 @@ def test_saved_reference_lifecycle_across_browser_and_mcp(flow):
     record = results[0].json()
     reference = record["people"][1]["reference"]
     assert reference["name"] == "Fixture Pat"
+    profile = next(
+        p
+        for p in invoke("review_photo", {"snapshotId": sid})["identityChoices"]
+        if p["personId"] == reference["personId"]
+    )
+    assert (
+        profile["partialConsent"]
+        and not profile["matchingConsent"]
+        and profile["consentRevision"] == 0
+    )
     assert record["people"][0] == other and counts() == (1, 1, 1)
     assert compare()["modelMatch"]["personId"] == reference["personId"]
     # Correcting a tag cannot silently transfer an enrolled sample.

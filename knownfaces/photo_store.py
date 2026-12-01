@@ -1220,7 +1220,11 @@ class PhotoStore(Store):
                     consentRevision=r[4],
                 )
                 for r in db.execute(
-                    """SELECT id,full_name,coalesce(m.face AND m.body,0),coalesce(m.face != m.body,0),
+                    """SELECT id,full_name,coalesce(m.face AND m.body,0),
+                    coalesce(m.face != m.body, EXISTS (
+                        SELECT 1 FROM ring_refs r JOIN photo_reference_consent c ON c.face=r.face
+                        WHERE r.person=people.id AND r.owner=?1
+                    )),
                     (SELECT count(*) FROM matching_consent_events WHERE owner=?1 AND person=id) FROM people LEFT JOIN matching_participants m ON m.person=id AND m.owner=?1 WHERE full_name IS NOT NULL AND
                 (id IN (SELECT person FROM photo_reference_people WHERE owner=?1)
                 OR id IN (SELECT person FROM ring_refs WHERE owner=?1)
