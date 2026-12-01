@@ -765,7 +765,13 @@ def test_correct_two_matches_and_history(flow, transport, monkeypatch):
 
     invoke, _, store, path = flow
     policy = RemotePolicy.load(path)
-    seed = invoke("submit_photo", upload("two"))
+    # The reference photo now retains its own authorized sighting. Query a window
+    # containing only the group photo under correction.
+    seed = invoke(
+        "submit_photo",
+        upload("two")
+        | {"capturedAt": (datetime.now(UTC) - timedelta(hours=2)).isoformat()},
+    )
     for item, name in zip(seed["people"], ["Fixture A", "Fixture B"]):
         common = dict(
             snapshotId=seed["snapshotId"],
