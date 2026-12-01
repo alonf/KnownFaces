@@ -115,3 +115,9 @@ The home service SHALL save a selected owner tag independently of matching eligi
 - **WHEN** the owner changes an observation's identity
 - **THEN** its previous samples cannot support future matches
 - **AND** removing a matching sample alone preserves authorized history while full identity withdrawal covers independent faces
+
+#### Scenario: Correct a body reference used on an earlier photo
+- **WHEN** a saved possible match loses a supporting body reference
+- **THEN** review and undelivered alert recovery retain the suggested identity only if remaining evidence independently met the score and runner-up margin for that observation
+- **AND** when no qualifying evidence survives, the next read removes the suggestion and preserves any owner-confirmed tag
+- **AND** a pre-upgrade suggestion without sample evidence requires reanalysis before it can appear again
