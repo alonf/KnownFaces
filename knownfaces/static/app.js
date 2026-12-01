@@ -145,7 +145,8 @@ function showPhoto(review, previewUrl, saveLabel) {
       (name) => new Option(name),
     ),
   );
-  let consentChanged = false;
+  let consentChanged = false,
+    consentRevision = 0;
   function consentState() {
     const sameName = profiles.filter((p) => p.name === input.value.trim());
     const profile = choices.value
@@ -153,6 +154,7 @@ function showPhoto(review, previewUrl, saveLabel) {
       : sameName.length === 1
         ? sameName[0]
         : null;
+    consentRevision = profile?.consentRevision ?? 0;
     consent.checked = Boolean(profile?.matchingConsent);
     consent.indeterminate = Boolean(profile?.partialConsent);
     consentChanged = false;
@@ -488,6 +490,7 @@ function showPhoto(review, previewUrl, saveLabel) {
         const name = input.value,
           checked = consent.checked,
           changed = consentChanged,
+          originalConsentRevision = consentRevision,
           identity = choices.value;
         choose(
           { ...adjusting.key, [adjusting.face ? "faceBox" : "box"]: box },
@@ -498,6 +501,7 @@ function showPhoto(review, previewUrl, saveLabel) {
         choices.value = identity;
         consent.checked = checked;
         consentChanged = changed;
+        consentRevision = originalConsentRevision;
       } else choose({ box, revision: 0 }, box, "");
     }
   };
@@ -514,7 +518,7 @@ function showPhoto(review, previewUrl, saveLabel) {
         ...target,
         ...(choices.value ? { identityId: choices.value } : {}),
         ...(canEnroll && consentChanged
-          ? { matchingConsent: consent.checked }
+          ? { matchingConsent: consent.checked, consentRevision }
           : {}),
         imageRevision: review.imageRevision,
         ownerLabel: input.value.trim(),
@@ -604,7 +608,9 @@ async function showReviewHome(fetchOptions, local, openSaved) {
         message(
           reloadRequired
             ? "Reload the gallery to continue."
-            : "You have reached the last photo in this view.",
+            : cursor
+              ? "More pages remain. Select Next photo to continue searching."
+              : "You have reached the last photo in this view.",
         );
     });
   }
@@ -643,6 +649,7 @@ async function showReviewHome(fetchOptions, local, openSaved) {
       const filtered =
         section === "tagged" || filter.day || filter.person || filter.camera;
       const before = listed.length;
+      let pagesRead = 0;
       do {
         const options = await fetchOptions();
         const res = await fetch(
@@ -719,11 +726,19 @@ async function showReviewHome(fetchOptions, local, openSaved) {
             }
           }),
         );
-      } while (filtered && cursor && listed.length - before < 12);
+        pagesRead++;
+      } while (
+        filtered &&
+        cursor &&
+        pagesRead < 3 &&
+        listed.length - before < 12
+      );
       el("review-empty").textContent = grid.children.length
         ? ""
         : filtered || section === "recent"
-          ? "No photos match this view."
+          ? cursor
+            ? "No matches on these pages. Load more photos to continue."
+            : "No photos match this view."
           : "No photos need review.";
     } finally {
       buttons.forEach((b) => (b.disabled = false));

@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS photo_reference_bindings (
  snapshot TEXT NOT NULL REFERENCES ring_photos ON DELETE CASCADE, target TEXT NOT NULL,
  person TEXT NOT NULL REFERENCES people ON DELETE CASCADE, name TEXT NOT NULL, PRIMARY KEY(snapshot,target));
 CREATE TABLE IF NOT EXISTS matching_consent_events (person TEXT NOT NULL REFERENCES people ON DELETE CASCADE,owner TEXT NOT NULL, at TEXT NOT NULL,face INTEGER NOT NULL,body INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS participant_consent_history ON matching_consent_events(owner,person);
 CREATE TABLE IF NOT EXISTS person_body_samples (
  snapshot TEXT NOT NULL, target TEXT NOT NULL, person TEXT NOT NULL REFERENCES matching_participants ON DELETE CASCADE,
  digest TEXT NOT NULL, model TEXT NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(snapshot,target));
@@ -76,6 +77,10 @@ CREATE TABLE IF NOT EXISTS photo_edits (
  request_id TEXT, fingerprint TEXT NOT NULL, action TEXT NOT NULL, candidate TEXT,
  name TEXT, person TEXT, UNIQUE(snapshot,request_id));
 CREATE INDEX IF NOT EXISTS photo_edits_target ON photo_edits(snapshot,target);
+CREATE TABLE IF NOT EXISTS photo_geometry_undo (
+ snapshot TEXT NOT NULL REFERENCES ring_photos ON DELETE CASCADE, target TEXT NOT NULL,
+ edit_number INTEGER NOT NULL, before_state TEXT NOT NULL, after_state TEXT NOT NULL,
+ old_vector BLOB, old_crop BLOB, PRIMARY KEY(snapshot,target,edit_number));
 CREATE TABLE IF NOT EXISTS photo_queue_edits (
  snapshot TEXT NOT NULL REFERENCES ring_photos ON DELETE CASCADE, request_id TEXT NOT NULL,
  revision INTEGER NOT NULL, state TEXT NOT NULL, observation_edits INTEGER NOT NULL,
@@ -1212,9 +1217,11 @@ class PhotoStore(Store):
                     name=r[1],
                     matchingConsent=bool(r[2]),
                     partialConsent=bool(r[3]),
+                    consentRevision=r[4],
                 )
                 for r in db.execute(
-                    """SELECT id,full_name,coalesce(m.face AND m.body,0),coalesce(m.face != m.body,0) FROM people LEFT JOIN matching_participants m ON m.person=id AND m.owner=?1 WHERE full_name IS NOT NULL AND
+                    """SELECT id,full_name,coalesce(m.face AND m.body,0),coalesce(m.face != m.body,0),
+                    (SELECT count(*) FROM matching_consent_events WHERE owner=?1 AND person=id) FROM people LEFT JOIN matching_participants m ON m.person=id AND m.owner=?1 WHERE full_name IS NOT NULL AND
                 (id IN (SELECT person FROM photo_reference_people WHERE owner=?1)
                 OR id IN (SELECT person FROM ring_refs WHERE owner=?1)
                 OR id IN (SELECT value FROM json_each(?2))) ORDER BY full_name,id""",
@@ -1259,6 +1266,7 @@ class PhotoStore(Store):
                     name=name,
                     matchingConsent=False,
                     partialConsent=False,
+                    consentRevision=0,
                 )
                 for name in sorted(names)
             ]
@@ -1274,6 +1282,157 @@ class PhotoStore(Store):
         ]
         return body_matching.extract(
             image if image is not None else raster(row["original"]), item["box"], others
+        )
+
+    @staticmethod
+    def geometry(photo, target):
+        """Capture just the target's geometry. Model output and references are never replayed."""
+        person = next(
+            (
+                p
+                for p in json.loads(photo["observations"])
+                if p["personObservationId"] == target
+            ),
+            None,
+        )
+        fid = person.get("faceId") if person else target
+        face = next(
+            (f for f in json.loads(photo["face_results"]) if f["faceId"] == fid), None
+        )
+        return {
+            "person": {
+                k: person[k]
+                for k in ("box", "source", "faceId", "faceBox")
+                if k in person
+            }
+            if person
+            else None,
+            "face": {
+                k: face[k]
+                for k in ("faceId", "box", "detectionScore", "personObservationId")
+            }
+            if face
+            else None,
+        }
+
+    def journal_geometry(self, db, original, target, old_evidence):
+        sid = original["id"]
+        before = self.geometry(original, target)
+        # Undoing the first tag on a newly drawn observation retains its stable region.
+        if not before["person"] and not before["face"]:
+            return
+        current = one(
+            db, "SELECT observations,face_results FROM ring_photos WHERE id=?", (sid,)
+        )
+        after = self.geometry(current, target)
+        if before == after:
+            return
+        # The new link may have used an existing independent detection. Undo detaches it.
+        fid = (after["face"] or {}).get("faceId")
+        before["detach"] = any(
+            f["faceId"] == fid and not f["personObservationId"]
+            for f in json.loads(original["face_results"])
+        )
+        number = db.execute(
+            "SELECT count(*) FROM photo_edits WHERE snapshot=? AND target=?",
+            (sid, target),
+        ).fetchone()[0]
+        removed = before["face"] and before["face"]["faceId"] != fid
+        vector, crop = old_evidence if removed else (None, None)
+        db.execute(
+            "INSERT INTO photo_geometry_undo VALUES(?,?,?,?,?,?,?)",
+            (sid, target, number, json.dumps(before), json.dumps(after), vector, crop),
+        )
+
+    def undo_geometry(self, db, photo, target, edit_number):
+        sid = photo["id"]
+        saved = db.execute(
+            "SELECT * FROM photo_geometry_undo WHERE snapshot=? AND target=? AND edit_number=?",
+            (sid, target, edit_number),
+        ).fetchone()
+        if saved is None:
+            return
+        before, after = (
+            json.loads(saved["before_state"]),
+            json.loads(saved["after_state"]),
+        )
+        if self.geometry(photo, target) != after:
+            raise Conflict(
+                "The region changed after this edit. Refresh before correcting it."
+            )
+        people, faces = (
+            json.loads(photo["observations"]),
+            json.loads(photo["face_results"]),
+        )
+        current = next((p for p in people if p["personObservationId"] == target), None)
+        old_face, new_face = before["face"], after["face"]
+        old_id = old_face and old_face["faceId"]
+        new_id = new_face and new_face["faceId"]
+        # Undo changes observation geometry only. Drop samples from the moved region;
+        # consent, including any intervening withdrawal, is independent of this edit.
+        if new_id and new_id != old_id:
+            db.execute(
+                "DELETE FROM samples WHERE id IN (SELECT sample FROM ring_refs WHERE face=?)",
+                (new_id,),
+            )
+            db.execute("UPDATE metadata SET gallery_revision=gallery_revision+1")
+            if before["detach"]:
+                next(f for f in faces if f["faceId"] == new_id)[
+                    "personObservationId"
+                ] = None
+            else:
+                faces = [f for f in faces if f["faceId"] != new_id]
+                db.execute(
+                    "DELETE FROM ring_faces WHERE snapshot=? AND id=?", (sid, new_id)
+                )
+        db.execute(
+            "DELETE FROM person_body_samples WHERE snapshot=? AND target=?",
+            (sid, target),
+        )
+        db.execute(
+            "DELETE FROM body_match_evidence WHERE snapshot=? AND target=?",
+            (sid, target),
+        )
+        raw_revision = current["revision"] if current else 0
+        if before["person"]:
+            for key in ("faceBox", "faceId", "box", "source"):
+                current.pop(key, None)
+            current.update(
+                before["person"],
+                modelMatch=None,
+                modelResult="no_match" if old_face else "no_usable_face",
+            )
+        elif current:
+            people.remove(current)
+        if old_face:
+            f = next((f for f in faces if f["faceId"] == old_id), None)
+            if f is None:
+                db.execute(
+                    "INSERT INTO ring_faces VALUES(?,?,?,?,?,?)",
+                    (
+                        old_id,
+                        sid,
+                        json.dumps(old_face["box"]),
+                        old_face["detectionScore"],
+                        saved["old_vector"],
+                        saved["old_crop"],
+                    ),
+                )
+                f = {"revision": raw_revision}
+                faces.append(f)
+            f.update(
+                old_face,
+                modelMatch=None,
+                modelResult="no_match",
+                revision=max(f["revision"], raw_revision),
+            )
+        db.execute(
+            "UPDATE ring_photos SET observations=?,face_results=? WHERE id=?",
+            (json.dumps(people), json.dumps(faces), sid),
+        )
+        db.execute(
+            "DELETE FROM photo_geometry_undo WHERE snapshot=? AND target=? AND edit_number=?",
+            (sid, target, edit_number),
         )
 
     def set_face_region(self, db, row, item, record, box):
@@ -1555,6 +1714,7 @@ class PhotoStore(Store):
         request_id=None,
         identity_id=None,
         consent=None,
+        consent_revision=None,
         scopes=(),
         face_box=None,
     ):
@@ -1562,6 +1722,11 @@ class PhotoStore(Store):
             set(scopes) & self.policy.enabled_scopes
         ):
             raise PermissionError("Enrollment permission required to change consent")
+        if (consent is None) != (consent_revision is None) or (
+            consent_revision is not None
+            and (type(consent_revision) is not int or consent_revision < 0)
+        ):
+            raise ValueError("Supply the current consentRevision with a consent change")
         if consent is not None and (not name or not request_id):
             raise ValueError("A consent change requires a confirmed name and retry ID")
         return self.edit(
@@ -1576,6 +1741,7 @@ class PhotoStore(Store):
             box=box,
             identity_id=identity_id,
             consent=consent,
+            consent_revision=consent_revision,
             face_box=face_box,
             request_id=request_id,
         )
@@ -1766,6 +1932,7 @@ class PhotoStore(Store):
         box=None,
         identity_id=None,
         consent=None,
+        consent_revision=None,
         face_box=None,
         request_id=None,
     ):
@@ -1791,7 +1958,11 @@ class PhotoStore(Store):
             json.dumps(
                 [digest, target, revision, action, name, candidate, box]
                 + ([str(identity_id)] if identity_id else [])
-                + ([{"consent": consent}] if consent is not None else [])
+                + (
+                    [{"consent": consent, "consentRevision": consent_revision}]
+                    if consent is not None
+                    else []
+                )
                 + ([{"faceBox": face_box}] if face_box is not None else [])
             ).encode()
         ).hexdigest()
@@ -1808,6 +1979,7 @@ class PhotoStore(Store):
                 if prior[0] != fingerprint:
                     raise Conflict("Request ID already used for a different edit")
                 return record
+            original = row
             items = record["people"] + [
                 f for f in record["faces"] if not f["personObservationId"]
             ]
@@ -1867,6 +2039,13 @@ class PhotoStore(Store):
                     raise Missing("Observation unavailable")
             if item["revision"] != revision:
                 raise Conflict("Review the current observation before editing")
+            region_edit = box is not None or face_box is not None
+            old_evidence = None
+            if region_edit and item.get("faceId"):
+                old_evidence = db.execute(
+                    "SELECT vector,crop FROM ring_faces WHERE snapshot=? AND id=?",
+                    (sid, item["faceId"]),
+                ).fetchone()
             if box is not None and target and item["box"] != box:
                 validate_box(box, row)
                 if "source" not in item and item.get("faceId") == target:
@@ -1950,7 +2129,15 @@ class PhotoStore(Store):
                     raise Conflict("Select the identity ID for this name")
                 if action == "reject" and person == candidate:
                     raise ValueError("Replacement is the rejected identity")
-            if consent is not None and (person or consent):
+            if consent is not None:
+                current_revision = db.execute(
+                    "SELECT count(*) FROM matching_consent_events WHERE owner=? AND person=?",
+                    (actor, person),
+                ).fetchone()[0]
+                if current_revision != consent_revision:
+                    raise Conflict(
+                        "Consent changed. Refresh this person before recording a new decision."
+                    )
                 if not person:
                     if db.execute(
                         "SELECT 1 FROM people WHERE full_name=?", (name,)
@@ -1968,6 +2155,21 @@ class PhotoStore(Store):
             if face_box is not None:
                 self.set_face_region(db, row, item, record, face_box)
                 row = authorize_row(db, self.policy, actor, sid)
+            if action == "undo":
+                # Select the last edit still on this observation's undo stack.
+                stack = []
+                for number, (kind,) in enumerate(
+                    db.execute(
+                        "SELECT action FROM photo_edits WHERE snapshot=? AND target=? ORDER BY rowid",
+                        (sid, target),
+                    ),
+                    1,
+                ):
+                    if kind == "undo":
+                        stack.pop()
+                    else:
+                        stack.append(number)
+                self.undo_geometry(db, row, target, stack[-1])
             self.record_edit(
                 db,
                 actor,
@@ -2027,6 +2229,8 @@ class PhotoStore(Store):
                     None,
                     action,
                 )
+            if region_edit:
+                self.journal_geometry(db, original, target, old_evidence)
             return self.finish(db, actor, sid)
 
     @staticmethod

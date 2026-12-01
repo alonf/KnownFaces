@@ -339,7 +339,7 @@ def test_ten_person_shared_review_day(flow, monkeypatch):
         return invoke("review_photo", {"snapshotId": record["snapshotId"]})
 
     first = event(1)
-    grant = tag(first, 0, "Fixture One", matchingConsent=True)
+    grant = tag(first, 0, "Fixture One", matchingConsent=True, consentRevision=0)
     assert "error" in invoke("label_person", grant, "knownfaces.label")
     assert read(first)["confirmedNames"] == []
     result = invoke("label_person", grant)
@@ -459,4 +459,55 @@ def test_ten_person_shared_review_day(flow, monkeypatch):
             ]
             is None
         )
+        browser.close()
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_sparse_gallery_filter_limits_each_scan(flow):
+    pw = pytest.importorskip("playwright.sync_api")
+    invoke, _, _, policyfile = flow
+    policy = RemotePolicy.load(policyfile)
+    with pw.sync_playwright() as w:
+        browser = w.chromium.launch(
+            channel=os.getenv(
+                "KF_TEST_BROWSER", "msedge" if os.name == "nt" else "chrome"
+            )
+        )
+        page = browser.new_page()
+        route_browser(page, invoke, policy)
+        calls = []
+
+        def collection(route):
+            cursor = route.request.url.split("needs-review")[-1].strip("/")
+            position = int(cursor or "0")
+            calls.append(position)
+            route.fulfill(
+                json={
+                    "items": [
+                        {
+                            "confirmedNames": ["Other fixture"],
+                            "cameraId": "fixture",
+                            "capturedAt": "2026-01-01T00:00:00Z",
+                            "snapshotId": "fixture",
+                            "needsReview": True,
+                        }
+                    ],
+                    "next": str(position + 1) if position < 4 else None,
+                }
+            )
+
+        page.route("**/pages/needs-review**", collection)
+        page.goto(invoke("knownfaces_app", {})["appUrl"])
+        pw.expect(page.locator(".review-card")).to_have_count(1)
+        page.locator("#review-filters [name=person]").fill("Rare fixture")
+        page.get_by_role("button", name="Filter", exact=True).click()
+        pw.expect(page.locator("#review-empty")).to_have_text(
+            "No matches on these pages. Load more photos to continue."
+        )
+        assert calls == [0, 0, 1, 2]
+        page.get_by_role("button", name="Load more photos").click()
+        pw.expect(page.locator("#review-empty")).to_have_text(
+            "No photos match this view."
+        )
+        assert calls == [0, 0, 1, 2, 3, 4]
         browser.close()

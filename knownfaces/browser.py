@@ -35,6 +35,7 @@ class LabelSelection(BaseModel):
     requestId: UUID | None = None
     personObservationId: UUID | None = None
     matchingConsent: StrictBool | None = None
+    consentRevision: StrictInt | None = Field(default=None, ge=0)
     faceBox: list[StrictInt] | None = Field(default=None, min_length=4, max_length=4)
     box: list[StrictInt] | None = Field(default=None, min_length=4, max_length=4)
 
@@ -292,6 +293,7 @@ async def write_review(store, actor, sid, request, scopes):
             edit.ownerLabel,
             True,
             consent=edit.matchingConsent,
+            consent_revision=edit.consentRevision,
             scopes=scopes,
             face_box=edit.faceBox,
             identity_id=str(edit.identityId) if edit.identityId else None,

@@ -196,6 +196,18 @@
         "default": null,
         "title": "Box"
       },
+      "consentRevision": {
+        "anyOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Consentrevision"
+      },
       "faceBox": {
         "anyOf": [
           {

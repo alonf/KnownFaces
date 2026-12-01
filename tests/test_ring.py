@@ -2039,6 +2039,7 @@ def test_single_save_regions_consent_and_retry(flow, monkeypatch):
         box=[0, 0, 118, 190],
         faceBox=[8, 10, 66, 82],
         matchingConsent=True,
+        consentRevision=0,
     )
     assert "error" in invoke("label_person", edit | {"faceBox": [200, 10, 66, 82]})
     record = invoke("label_person", edit)
@@ -2055,7 +2056,7 @@ def test_single_save_regions_consent_and_retry(flow, monkeypatch):
         revision=item["revision"],
         requestId=str(uuid4()),
     )
-    del later["matchingConsent"]
+    del later["matchingConsent"], later["consentRevision"]
     updated = invoke("label_person", later)
     assert len(updated["faces"]) == 1 and updated["faces"][0]["box"] == [
         166,
@@ -2182,3 +2183,159 @@ def test_renewed_consent_refreshes_a_running_gallery_cache(flow):
             assert lookup()[0][0] == pid
         else:
             assert not lookup()
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+@pytest.mark.parametrize("stale_client", ["browser", "mcp"])
+def test_withdrawal_blocks_stale_consent_across_photos(flow, stale_client):
+    from uuid import uuid4
+
+    invoke, _, store, path = flow
+    policy = RemotePolicy.load(path)
+    token = invoke.token(
+        "knownfaces.photo.view knownfaces.label knownfaces.enroll",
+        azp=str(policy.photo_review.browser_client_id),
+    )
+
+    def label(client, snap, edit):
+        if client == "browser":
+            response = invoke.http.post(
+                "/v1/photo-review/" + snap["snapshotId"] + "/label",
+                json=edit,
+                headers={"Authorization": "Bearer " + token},
+            )
+            return response.status_code, response.json() if response.content else {}
+        result = invoke(
+            "label_person",
+            dict(edit, ownerApproved=True, snapshotId=snap["snapshotId"]),
+        )
+        return (409 if "error" in result else 200), result
+
+    def decision(snap, consent, generation):
+        p = snap["people"][0]
+        return dict(
+            ownerLabel="Test participant",
+            imageRevision=snap["imageRevision"],
+            personObservationId=p["personObservationId"],
+            revision=p["revision"],
+            matchingConsent=consent,
+            consentRevision=generation,
+            requestId=str(uuid4()),
+        )
+
+    a, b = [
+        invoke("submit_photo", upload("face") | {"eventId": key}) for key in ("a", "b")
+    ]
+    initial = decision(a, True, 0)
+    assert (
+        label(
+            stale_client,
+            a,
+            {k: v for k, v in initial.items() if k != "consentRevision"},
+        )[0]
+        != 200
+    )
+    ok, a = label("mcp", a, initial)
+    assert ok == 200 and a["people"][0]["reference"]
+
+    def profile():
+        return invoke("review_photo", {"snapshotId": a["snapshotId"]})[
+            "identityChoices"
+        ][0]
+
+    rev = profile()["consentRevision"]
+    stale = decision(a, True, rev)
+    withdrawal = decision(b, False, rev)
+    other = "mcp" if stale_client == "browser" else "browser"
+    assert label(other, b, withdrawal)[0] == 200
+    assert label(other, b, withdrawal)[0] == 200
+    status, response = label(stale_client, a, stale)
+    assert status == 409 and "Consent changed" in str(response)
+    assert (
+        label("mcp", a, initial)[0] == 200
+    )  # replay of the original success is read-only
+    assert profile()["consentRevision"] == rev + 1 and not profile()["matchingConsent"]
+    with store.connection() as db:
+        assert not db.execute("SELECT 1 FROM ring_refs").fetchone()
+        assert not db.execute("SELECT 1 FROM person_body_samples").fetchone()
+        assert not db.execute(
+            "SELECT 1 FROM photo_edits WHERE request_id=?", (stale["requestId"],)
+        ).fetchone()
+
+
+def test_geometry_undo_after_consent_withdrawal(flow):
+    from uuid import uuid4
+
+    invoke, _, store, _ = flow
+    a, b = [
+        invoke("submit_photo", upload("face") | {"eventId": key, "recognize": False})
+        for key in ("before", "withdraw")
+    ]
+
+    def save(snapshot, name, revision, **edit):
+        return invoke(
+            "label_person",
+            dict(
+                snapshotId=snapshot["snapshotId"],
+                imageRevision=snapshot["imageRevision"],
+                ownerApproved=True,
+                ownerLabel=name,
+                revision=revision,
+                requestId=str(uuid4()),
+                **edit,
+            ),
+        )
+
+    name = "Fixture geometry"
+    before = save(
+        a,
+        name,
+        0,
+        box=[0, 0, 118, 190],
+        faceBox=[8, 10, 66, 82],
+        matchingConsent=True,
+        consentRevision=0,
+    )
+    p = before["people"][0]
+    key = p["personObservationId"]
+    face = before["faces"][0]
+    assert p["reference"]
+    moved = save(
+        a,
+        name,
+        p["revision"],
+        personObservationId=key,
+        box=[140, 0, 118, 190],
+        faceBox=[146, 8, 66, 82],
+    )
+    assert moved["faces"][0]["box"] != face["box"] and moved["people"][0]["reference"]
+    withdrawn = save(
+        b, name, 0, box=[0, 0, 118, 190], matchingConsent=False, consentRevision=1
+    )
+    assert withdrawn["people"][0]["ownerLabel"] == name
+    undo = dict(
+        snapshotId=a["snapshotId"],
+        imageRevision=a["imageRevision"],
+        targetId=key,
+        revision=moved["people"][0]["revision"],
+        action="undo",
+        ownerApproved=True,
+        requestId=str(uuid4()),
+    )
+    restored = invoke("correct_photo_observation", undo)
+    assert invoke("correct_photo_observation", undo) == restored
+    current = invoke("review_photo", {"snapshotId": a["snapshotId"]})
+    assert (
+        current["people"][0]["box"] == p["box"]
+        and current["people"][0]["faceBox"] == p["faceBox"]
+    )
+    assert (
+        current["people"][0]["ownerLabel"] == name
+        and current["people"][0]["reference"] is None
+    )
+    assert [(f["faceId"], f["box"]) for f in current["faces"]] == [
+        (face["faceId"], face["box"])
+    ]
+    with store.connection() as db:
+        assert not db.execute("SELECT 1 FROM ring_refs").fetchone()
+        assert not db.execute("SELECT 1 FROM person_body_samples").fetchone()

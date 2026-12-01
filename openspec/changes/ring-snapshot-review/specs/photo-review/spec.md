@@ -139,3 +139,13 @@ Both interfaces SHALL use the same authorized observation edits and owner-record
 #### Scenario: Set aside or restore a photo
 - **WHEN** the owner marks a photo empty or bad, or returns it to the queue
 - **THEN** its queue membership changes without deleting the photo, edits or original capture
+
+#### Scenario: A delayed decision arrives after withdrawal on another photo
+- **WHEN** either client submits a consent change with an outdated person-level consent revision
+- **THEN** the entire save is rejected and the later withdrawal remains effective
+- **AND** replaying a previously committed request cannot grant consent again
+
+#### Scenario: Undo an edited region after withdrawal
+- **WHEN** the owner undoes a change to a selected person's face region
+- **THEN** the previous rectangle and face association are restored for that observation
+- **AND** undo preserves the current person-level consent and does not restore removed references

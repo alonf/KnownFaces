@@ -7,6 +7,8 @@ from typing import Any, Literal
 from uuid import UUID
 
 from mcp import types
+from mcp.server.mcpserver.exceptions import ToolError
+from .store import Conflict
 from mcp.server.mcpserver import Context
 from pydantic import StrictBool, StrictInt
 from starlette.concurrency import run_in_threadpool
@@ -224,26 +226,31 @@ def register(tool, base, policy):
         identityId: UUID | None = None,
         faceBox: list[StrictInt] | None = None,
         matchingConsent: StrictBool | None = None,
+        consentRevision: StrictInt | None = None,
     ) -> dict[str, Any]:
-        """Save tag for one selected person. Optionally adjust their box or select an existing identityId. Use faceBox for a selected face and box for a body, in original oriented pixels. Relay only the supplied name. Use matchingConsent true for explicit agreement to both matching types or false for explicit withdrawal. Omit to preserve consent. Consent changes require enrollment access and a stable requestId. Use revision 0 for a new box. Ask if ambiguous."""
+        """Save tag for one selected person. Optionally adjust their box or select an existing identityId. Use faceBox for a selected face and box for a body, in original oriented pixels. Relay only the supplied name. Use matchingConsent true for explicit agreement to both matching types or false for explicit withdrawal. Omit to preserve consent. For a consent change use consentRevision from review_photo identityChoices (0 for a new person), enrollment access, and a stable requestId. If consent changed, refresh and ask the owner before making a new decision. Use revision 0 for a new box. Ask if ambiguous."""
         if faceId and personObservationId:
             raise ValueError("Select one person or unlinked face")
         target = personObservationId or faceId
-        return store.change(
-            actor(ctx),
-            str(snapshotId),
-            imageRevision,
-            str(target) if target else None,
-            box,
-            revision,
-            ownerLabel,
-            ownerApproved,
-            request_id=str(requestId) if requestId else None,
-            scopes=ctx.request_context.request.state.principal.scopes,
-            consent=matchingConsent,
-            face_box=faceBox,
-            identity_id=str(identityId) if identityId else None,
-        )
+        try:
+            return store.change(
+                actor(ctx),
+                str(snapshotId),
+                imageRevision,
+                str(target) if target else None,
+                box,
+                revision,
+                ownerLabel,
+                ownerApproved,
+                request_id=str(requestId) if requestId else None,
+                scopes=ctx.request_context.request.state.principal.scopes,
+                consent=matchingConsent,
+                consent_revision=consentRevision,
+                face_box=faceBox,
+                identity_id=str(identityId) if identityId else None,
+            )
+        except Conflict as exc:
+            raise ToolError(str(exc)) from exc
 
     @tool("correct_photo_observation")
     def correct(
@@ -258,7 +265,7 @@ def register(tool, base, policy):
         candidateId: UUID | None = None,
         replacementName: str | None = None,
     ) -> dict[str, Any]:
-        """Reject the displayed model candidate (pass its candidateId and optional owner-provided replacementName), dismiss a non-person detection, or undo the latest edit. Use a personObservationId or an unlinked faceId as targetId. Read the exact snapshot first and ask only when ambiguous. Repeat an identical request with the same requestId."""
+        """Reject the displayed model candidate (pass its candidateId and optional owner-provided replacementName), dismiss a non-person detection, or undo the latest edit. Undo restores a journaled region without re-enrolling removed references or changing current consent. Use a personObservationId or an unlinked faceId as targetId. Read the exact snapshot first and ask only when ambiguous. Repeat an identical request with the same requestId."""
         return store.edit(
             actor(ctx),
             str(snapshotId),
