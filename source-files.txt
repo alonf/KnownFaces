@@ -110,6 +110,7 @@ scripts/configure_github.py
 scripts/export_body_model.py
 scripts/fixtures.py
 scripts/install-bicep.sh
+scripts/install_body_model.py
 scripts/installed_activation.py
 scripts/installed_operator.py
 scripts/package_gateway.py
