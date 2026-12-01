@@ -2155,3 +2155,30 @@ def test_owner_resolves_independent_face_with_exact_region(flow, monkeypatch):
     assert linked["faces"][0]["personObservationId"] == left["personObservationId"]
     assert linked["faces"][0]["ownerLabel"] == "Fixture left"
     assert linked["people"][1] == right
+
+
+def test_renewed_consent_refreshes_a_running_gallery_cache(flow):
+    from uuid import uuid4
+    from knownfaces.store import Store
+
+    _, _, remote, path = flow
+    actor = photo_store.owner_id(RemotePolicy.load(path))
+    gallery = Store(remote.path, Vision())
+    pid = str(uuid4())
+    face = Vision().inspect(photo((255, 0, 0)))[1][0]
+    with gallery.connection(write=True) as db:
+        db.execute("INSERT INTO people VALUES(?,?)", (pid, "Fixture cache"))
+        gallery.add_sample(db, pid, None, face, 2)
+
+    def lookup():
+        with gallery.connection() as db:
+            return gallery.matches(db, [face])
+
+    assert lookup()[0][0] == pid
+    for allowed in (False, True):
+        with gallery.connection(write=True) as db:
+            photo_store.set_matching_consent(db, actor, pid, allowed, allowed)
+        if allowed:
+            assert lookup()[0][0] == pid
+        else:
+            assert not lookup()

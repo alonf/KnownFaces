@@ -132,7 +132,8 @@ def set_matching_consent(db, owner, person, face, body):
             "DELETE FROM samples WHERE id IN (SELECT sample FROM ring_refs WHERE person=? AND owner=?)",
             (person, owner),
         )
-        db.execute("UPDATE metadata SET gallery_revision=gallery_revision+1")
+    # The same cached gallery serves future comparisons after withdrawal or renewed consent.
+    db.execute("UPDATE metadata SET gallery_revision=gallery_revision+1")
     db.execute(
         "INSERT INTO matching_consent_events VALUES(?,?,?,?,?)",
         (
