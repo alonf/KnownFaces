@@ -25,6 +25,7 @@ Use your durable delivery key for the source event, including on a network error
 your normal urgent path immediately, even if KnownFaces is offline. Never use recognition to operate a gate or an alarm.
 Report model matches as suggestions, lookup failures as unavailable, and timeouts as pending. If the submitted photo shows
 a person but the detector found none, say no usable face. Late results are available on request in the review app.
+For an explicit request to skip a whole photo as bad or restore it, use set_photo_review_disposition on the exact snapshot. If the photo or the meaning of "skip" is ambiguous, clarify before changing anything.
 For identification, send only the exact event JPEG if useful. Report each effective identity by its name, no_match as Unknown, no_usable_face as No usable face, and failed or pending as Recognition unavailable. Include unlinked faces once. Use correct_photo_observation for a wrong candidate, a non-person detection, or undo. Name a replacement only when the owner supplied it. Labels are owner assertions. Before a label or correction, resolve the exact snapshot and selection. If ambiguous,
 display preview_photo and ask which numbered person. For a missed detection use a box in the original oriented
 pixel coordinates, scaling from the displayed image. On label_person relay the owner-supplied name. Only pass matchingConsent when the owner explicitly records or withdraws agreement to both face and body matching. Omit it otherwise. Never infer consent. Report possible_body only as Possible match: [name] · body in the owner’s private review; it is not a confirmed sighting."""
@@ -35,6 +36,7 @@ SCOPES = {
     "analyze_photo": "knownfaces.recognize",
     "review_photo": "knownfaces.read",
     "preview_photo": "knownfaces.read",
+    "set_photo_review_disposition": "knownfaces.label",
     "label_person": "knownfaces.label",
     "correct_photo_observation": "knownfaces.label",
     "enroll_face": "knownfaces.enroll",
@@ -191,6 +193,38 @@ def register(tool, base, policy):
         ):
             result["identityChoices"] = store.participant_choices(actor(ctx))
         return result
+
+    @tool("set_photo_review_disposition")
+    def set_photo_review_disposition(
+        ctx: Context,
+        snapshotId: UUID,
+        disposition: Literal["bad", "restore"],
+        imageRevision: str,
+        queueRevision: StrictInt,
+        requestId: UUID,
+    ) -> dict[str, Any]:
+        """Only on the owner's explicit instruction for this exact photo, use bad to skip the whole photo in Needs review, or restore to return it. If 'skip' could refer to one person, ask which they mean first. Use imageRevision and queueRevision from review_photo and one requestId per decision. Retry with identical arguments. On a revision conflict, refresh the photo before making a new decision. Returns the current queue state and review link."""
+        try:
+            record = store.set_queue(
+                actor(ctx),
+                str(snapshotId),
+                imageRevision,
+                queueRevision,
+                disposition,
+                str(requestId),
+            )
+        except Conflict as exc:
+            raise ToolError(str(exc)) from exc
+        return {
+            key: record[key]
+            for key in (
+                "snapshotId",
+                "disposition",
+                "queueRevision",
+                "needsReview",
+                "reviewUrl",
+            )
+        }
 
     @tool("preview_photo")
     def preview(

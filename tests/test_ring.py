@@ -2139,6 +2139,45 @@ def test_queue_disposition_auth_revision_and_replay(flow):
     assert restored.json()["needsReview"] and restored.json()["queueRevision"] == 2
 
 
+def test_mcp_queue_write_requires_owner_grant_and_current_revisions(flow):
+    from uuid import uuid4
+
+    invoke, _, _, _ = flow
+    photo = invoke("submit_photo", upload("empty") | {"recognize": False})
+    target = {"snapshotId": photo["snapshotId"]}
+    before = invoke("review_photo", target)
+    edit = dict(
+        **target,
+        disposition="bad",
+        imageRevision=before["imageRevision"],
+        queueRevision=before["queueRevision"],
+        requestId=str(uuid4()),
+    )
+    tool = "set_photo_review_disposition"
+    assert "error" in invoke(tool, edit, "knownfaces.read")
+    other = invoke.token("knownfaces.label", oid=str(uuid4()))
+    assert call(invoke.http, other, tool, edit).status_code == 401
+    assert "error" in invoke(tool, edit | {"disposition": "empty"})
+    assert "Photo changed" in invoke(tool, edit | {"imageRevision": "0" * 64})["error"]
+    assert invoke("review_photo", target) == before
+    saved = invoke(tool, edit)
+    assert saved["disposition"] == "bad"
+    assert (
+        "Request ID already used"
+        in invoke(tool, edit | {"disposition": "restore"})["error"]
+    )
+    stale = edit | {"disposition": "restore", "requestId": str(uuid4())}
+    assert "Refresh" in invoke(tool, stale)["error"]
+    current = invoke("review_photo", target)
+    assert (
+        current["queueRevision"] == saved["queueRevision"]
+        and not current["needsReview"]
+    )
+    restored = invoke(tool, stale | {"queueRevision": current["queueRevision"]})
+    assert restored["needsReview"]
+    assert invoke(tool, edit) == restored  # A delayed retry must not hide it again.
+
+
 def test_owner_resolves_independent_face_with_exact_region(flow, monkeypatch):
     from uuid import uuid4
 

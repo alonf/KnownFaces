@@ -196,6 +196,7 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
     assert {
         "remove_face_reference",
         "correct_photo_observation",
+        "set_photo_review_disposition",
         "label_person",
         "review_photo",
     } <= schemas.keys()
@@ -459,6 +460,93 @@ def test_ten_person_shared_review_day(flow, monkeypatch):
             ]
             is None
         )
+        browser.close()
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_mcp_bad_photo_and_restore_in_browser(flow):
+    from uuid import uuid4
+
+    pw = pytest.importorskip("playwright.sync_api")
+    invoke, _, _, policy_file = flow
+    photo = invoke("submit_photo", upload("two"))
+    target = {"snapshotId": photo["snapshotId"]}
+    first, _ = photo["people"]
+    invoke(
+        "label_person",
+        dict(
+            **target,
+            imageRevision=photo["imageRevision"],
+            personObservationId=first["personObservationId"],
+            revision=first["revision"],
+            ownerLabel="Fixture person",
+            ownerApproved=True,
+            matchingConsent=True,
+            consentRevision=0,
+            requestId=str(uuid4()),
+        ),
+    )
+    before = invoke("review_photo", target)
+    assert before["needsReview"] and before["confirmedNames"] == ["Fixture person"]
+    assert (
+        before["people"][0]["reference"]
+        and before["identityChoices"][0]["matchingConsent"]
+    )
+
+    def set_state(state, review):
+        edit = dict(
+            **target,
+            imageRevision=review["imageRevision"],
+            queueRevision=review["queueRevision"],
+            requestId=str(uuid4()),
+            disposition=state,
+        )
+        receipt = invoke("set_photo_review_disposition", edit, "knownfaces.label")
+        assert receipt == {
+            **target,
+            "disposition": state,
+            "needsReview": state == "restore",
+            "reviewUrl": before["reviewUrl"],
+            "queueRevision": review["queueRevision"] + 1,
+        }
+        assert (
+            invoke("set_photo_review_disposition", edit, "knownfaces.label") == receipt
+        )
+        current = invoke("review_photo", target)
+        for key in (
+            "imageRevision",
+            "people",
+            "faces",
+            "confirmedNames",
+            "identityChoices",
+        ):
+            assert current[key] == before[key]
+        return current
+
+    with pw.sync_playwright() as w:
+        browser = w.chromium.launch(
+            channel=os.getenv(
+                "KF_TEST_BROWSER", "msedge" if os.name == "nt" else "chrome"
+            )
+        )
+        page = browser.new_page()
+        route_browser(page, invoke, RemotePolicy.load(policy_file))
+        page.goto(before["appUrl"])
+        card = page.locator(".review-card")
+        pw.expect(card).to_have_count(1)
+        bad = set_state("bad", before)
+        page.reload()
+        pw.expect(page.locator("#review-empty")).to_be_visible()
+        pw.expect(card).to_have_count(0)
+        page.get_by_role("button", name="All photos", exact=True).click()
+        pw.expect(card).to_contain_text("Marked bad")
+        card.click()
+        pw.expect(page).to_have_url(before["reviewUrl"])
+        pw.expect(page.locator("#photo-people")).to_contain_text("Fixture person")
+        set_state("restore", bad)
+        page.goto(before["appUrl"])
+        pw.expect(card).to_have_count(1)
+        pw.expect(card).to_contain_text("Fixture person")
         browser.close()
 
 

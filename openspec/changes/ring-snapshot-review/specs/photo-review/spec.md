@@ -140,6 +140,13 @@ Both interfaces SHALL use the same authorized observation edits and owner-record
 - **WHEN** the owner marks a photo empty or bad, or returns it to the queue
 - **THEN** its queue membership changes without deleting the photo, edits or original capture
 
+#### Scenario: Skip and restore the exact photo in chat
+- **WHEN** the owner explicitly asks to skip a particular whole photo or restore it through MCP
+- **THEN** the service SHALL use the web queue operation with the label grant, snapshot ID, image and queue revisions, and a stable request ID
+- **AND** return the current disposition, review membership and exact review link while preserving observations, tags, consent and references
+- **AND** a replay SHALL apply no additional edit, and an unauthorized caller or a new stale edit SHALL leave the queue unchanged
+- **AND** the client SHALL clarify an ambiguous photo or person selection before submitting a whole-photo change
+
 #### Scenario: A delayed decision arrives after withdrawal on another photo
 - **WHEN** either client submits a consent change with an outdated person-level consent revision
 - **THEN** the entire save is rejected and the later withdrawal remains effective

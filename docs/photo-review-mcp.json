@@ -503,6 +503,45 @@
     "title": "reviewArguments",
     "type": "object"
   },
+  "set_photo_review_disposition": {
+    "properties": {
+      "disposition": {
+        "enum": [
+          "bad",
+          "restore"
+        ],
+        "title": "Disposition",
+        "type": "string"
+      },
+      "imageRevision": {
+        "title": "Imagerevision",
+        "type": "string"
+      },
+      "queueRevision": {
+        "title": "Queuerevision",
+        "type": "integer"
+      },
+      "requestId": {
+        "format": "uuid",
+        "title": "Requestid",
+        "type": "string"
+      },
+      "snapshotId": {
+        "format": "uuid",
+        "title": "Snapshotid",
+        "type": "string"
+      }
+    },
+    "required": [
+      "snapshotId",
+      "disposition",
+      "imageRevision",
+      "queueRevision",
+      "requestId"
+    ],
+    "title": "set_photo_review_dispositionArguments",
+    "type": "object"
+  },
   "submit_photo": {
     "properties": {
       "cameraId": {

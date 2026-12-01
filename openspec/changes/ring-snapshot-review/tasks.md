@@ -22,3 +22,4 @@
 - [x] 4.1 Save the owner's selected regions, name and consent through one revision-checked operation shared by browser and MCP.
 - [x] 4.2 Filter the gallery, restore hidden photos, and continue through the queue.
 - [x] 4.3 Exercise a synthetic ten-person day across both interfaces.
+- [x] 4.4 Expose the web Bad photo and Restore queue operation through MCP and test authorization, retry safety and both transitions in the gallery.
