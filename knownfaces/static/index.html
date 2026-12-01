@@ -33,14 +33,26 @@
             <button data-section="needs-review" aria-pressed="true">
               Needs review
             </button>
-            <button data-section="recent" aria-pressed="false">Recent</button>
+            <button data-section="recent" aria-pressed="false">
+              All photos
+            </button>
+            <button data-section="tagged" aria-pressed="false">Tagged</button>
           </nav>
+          <form id="review-filters">
+            <label>Name<input type="search" name="person" dir="auto" /></label>
+            <label>Date<input type="date" name="day" /></label>
+            <label
+              >Camera<input type="search" name="camera" dir="auto"
+            /></label>
+            <button>Filter</button><button type="reset">Clear</button>
+          </form>
           <div id="review-grid"></div>
           <p id="review-empty" role="status"></p>
           <button id="review-more" hidden>Load more photos</button>
         </section>
         <section id="photo-review" hidden aria-label="Snapshot review">
           <a class="review-back" href="/photos">← All photos</a>
+          <button id="next-photo" type="button">Next photo</button>
           <h1 id="photo-title" tabindex="-1">Snapshot review</h1>
           <p id="photo-event"></p>
           <div class="review-layout">
@@ -48,6 +60,7 @@
               <div class="photo-frame">
                 <img id="photo-preview" alt="Saved event photo" />
                 <svg id="photo-overlay" aria-hidden="true">
+                  <rect id="photo-face-selection" width="0" height="0" />
                   <rect id="photo-selection" width="0" height="0" />
                 </svg>
               </div>
@@ -61,6 +74,18 @@
               <button id="photo-reference-signin" type="button" hidden>
                 Sign in for reference access
               </button>
+              <div id="queue-actions" hidden>
+                <button type="button" data-state="empty">
+                  No one in this photo
+                </button>
+                <button type="button" data-state="bad">Mark as bad</button>
+                <button type="button" data-state="reviewed">
+                  Mark reviewed
+                </button>
+                <button type="button" data-state="restore">
+                  Return to Needs review
+                </button>
+              </div>
               <form id="photo-label" hidden>
                 <button id="photo-draw" type="button" aria-pressed="false">
                   Draw a person box
@@ -81,6 +106,7 @@
                   >Person label
                   <input
                     name="ownerLabel"
+                    list="known-names"
                     dir="auto"
                     maxlength="200"
                     required
@@ -91,7 +117,16 @@
                     <option value="">Enter a name</option>
                   </select></label
                 >
+                <datalist id="known-names"></datalist>
+                <label id="reference-consent"
+                  ><input type="checkbox" id="matching-consent" />Agreed to face
+                  and body matching</label
+                >
+                <small id="consent-note"></small>
                 <button type="submit" disabled>Save tag</button>
+                <button type="button" id="adjust-face" hidden>
+                  Set face box
+                </button>
                 <div id="photo-actions" hidden>
                   <button type="button" id="adjust-box">
                     Adjust person box
@@ -100,7 +135,7 @@
                   <button type="button" id="dismiss-target">
                     Not a person
                   </button>
-                  <button type="button" id="undo-target">
+                  <button type="button" id="undo-target" title="Undo the last correction, including edited regions. Removed references stay removed.">
                     Undo correction
                   </button>
                 </div>

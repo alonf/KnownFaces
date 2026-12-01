@@ -7,6 +7,8 @@ from typing import Any, Literal
 from uuid import UUID
 
 from mcp import types
+from mcp.server.mcpserver.exceptions import ToolError
+from .store import Conflict
 from mcp.server.mcpserver import Context
 from pydantic import StrictBool, StrictInt
 from starlette.concurrency import run_in_threadpool
@@ -25,7 +27,7 @@ Report model matches as suggestions, lookup failures as unavailable, and timeout
 a person but the detector found none, say no usable face. Late results are available on request in the review app.
 For identification, send only the exact event JPEG if useful. Report each effective identity by its name, no_match as Unknown, no_usable_face as No usable face, and failed or pending as Recognition unavailable. Include unlinked faces once. Use correct_photo_observation for a wrong candidate, a non-person detection, or undo. Name a replacement only when the owner supplied it. Labels are owner assertions. Before a label or correction, resolve the exact snapshot and selection. If ambiguous,
 display preview_photo and ask which numbered person. For a missed detection use a box in the original oriented
-pixel coordinates, scaling from the displayed image. Only a locally pre-authorized participant can supply matching examples on Save tag. Never infer consent. Report possible_body only as Possible match: [name] · body in the owner’s private review; it is not a confirmed sighting."""
+pixel coordinates, scaling from the displayed image. On label_person relay the owner-supplied name. Only pass matchingConsent when the owner explicitly records or withdraws agreement to both face and body matching. Omit it otherwise. Never infer consent. Report possible_body only as Possible match: [name] · body in the owner’s private review; it is not a confirmed sighting."""
 
 SCOPES = {
     "knownfaces_app": "knownfaces.read",
@@ -150,7 +152,7 @@ def register(tool, base, policy):
             saved=saved,
             analyze=compare,
             claim=lambda decision: asyncio.to_thread(
-                store.claim_alert, owner, camera, event, decision
+                store.claim_alert, owner, camera, event, decision, visible=personVisible
             ),
             budget=min(
                 settings.recognition_wait_seconds - age(photoAvailableAt),
@@ -222,23 +224,33 @@ def register(tool, base, policy):
         faceId: UUID | None = None,
         requestId: UUID | None = None,
         identityId: UUID | None = None,
+        faceBox: list[StrictInt] | None = None,
+        matchingConsent: StrictBool | None = None,
+        consentRevision: StrictInt | None = None,
     ) -> dict[str, Any]:
-        """Save tag for one selected person. Optionally adjust their box or select an existing identityId. A locally enabled participant supplies eligible face and body samples on this save. Use revision 0 for a new box. Ask if ambiguous."""
+        """Save tag for one selected person. Optionally adjust their box or select an existing identityId. Use faceBox for a selected face and box for a body, in original oriented pixels. Relay only the supplied name. Use matchingConsent true for explicit agreement to both matching types or false for explicit withdrawal. Omit to preserve consent. For a consent change use consentRevision from review_photo identityChoices (0 for a new person), enrollment access, and a stable requestId. If consent changed, refresh and ask the owner before making a new decision. Use revision 0 for a new box. Ask if ambiguous."""
         if faceId and personObservationId:
             raise ValueError("Select one person or unlinked face")
         target = personObservationId or faceId
-        return store.change(
-            actor(ctx),
-            str(snapshotId),
-            imageRevision,
-            str(target) if target else None,
-            box,
-            revision,
-            ownerLabel,
-            ownerApproved,
-            request_id=str(requestId) if requestId else None,
-            identity_id=str(identityId) if identityId else None,
-        )
+        try:
+            return store.change(
+                actor(ctx),
+                str(snapshotId),
+                imageRevision,
+                str(target) if target else None,
+                box,
+                revision,
+                ownerLabel,
+                ownerApproved,
+                request_id=str(requestId) if requestId else None,
+                scopes=ctx.request_context.request.state.principal.scopes,
+                consent=matchingConsent,
+                consent_revision=consentRevision,
+                face_box=faceBox,
+                identity_id=str(identityId) if identityId else None,
+            )
+        except Conflict as exc:
+            raise ToolError(str(exc)) from exc
 
     @tool("correct_photo_observation")
     def correct(
@@ -253,7 +265,7 @@ def register(tool, base, policy):
         candidateId: UUID | None = None,
         replacementName: str | None = None,
     ) -> dict[str, Any]:
-        """Reject the displayed model candidate (pass its candidateId and optional owner-provided replacementName), dismiss a non-person detection, or undo the latest edit. Use a personObservationId or an unlinked faceId as targetId. Read the exact snapshot first and ask only when ambiguous. Repeat an identical request with the same requestId."""
+        """Reject the displayed model candidate (pass its candidateId and optional owner-provided replacementName), dismiss a non-person detection, or undo the latest edit. Undo restores a journaled region without re-enrolling removed references or changing current consent. Use a personObservationId or an unlinked faceId as targetId. Read the exact snapshot first and ask only when ambiguous. Repeat an identical request with the same requestId."""
         return store.edit(
             actor(ctx),
             str(snapshotId),

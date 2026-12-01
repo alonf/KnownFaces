@@ -17,3 +17,8 @@
 - [x] 3.1 Add scoped participant opt-in, one-save tagging, separate face/body examples and correction-safe sightings.
 - [x] 3.2 Exercise group selection, evidence quality, independent events and withdrawal with synthetic fixtures.
 - [ ] 3.3 Verify on two different events of an explicitly opted-in participant.
+
+## 4. Everyday tagging and shared review
+- [x] 4.1 Save the owner's selected regions, name and consent through one revision-checked operation shared by browser and MCP.
+- [x] 4.2 Filter the gallery, restore hidden photos, and continue through the queue.
+- [x] 4.3 Exercise a synthetic ten-person day across both interfaces.

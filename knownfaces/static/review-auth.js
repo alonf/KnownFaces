@@ -123,6 +123,13 @@ async function openRemotePhoto() {
     if (!metadata.ok)
       throw Error("This photo is unavailable for this account.");
     const photo = await metadata.json();
+    nextFromPhoto(photo, false, async () => {
+      const token = await auth.acquireTokenSilent({ scopes: granted, account });
+      return {
+        ...options,
+        headers: { Authorization: "Bearer " + token.accessToken },
+      };
+    });
     let blob;
     async function display(record) {
       const image = await fetch(url + "/preview", options);

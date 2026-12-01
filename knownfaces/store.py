@@ -50,6 +50,9 @@ def one(db, query, args=()):
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS metadata (model TEXT NOT NULL, gallery_revision INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS people (id TEXT PRIMARY KEY, full_name TEXT);
+CREATE TABLE IF NOT EXISTS matching_participants (
+ person TEXT PRIMARY KEY REFERENCES people ON DELETE CASCADE, owner TEXT NOT NULL,
+ face INTEGER NOT NULL, body INTEGER NOT NULL, approved_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS people_name ON people(full_name COLLATE NOCASE);
 CREATE TABLE IF NOT EXISTS snapshots (
  id TEXT PRIMARY KEY, camera_id TEXT NOT NULL, event_id TEXT, fingerprint TEXT NOT NULL,
@@ -109,7 +112,7 @@ class Store:
     def gallery_rows(self, db):
         return db.execute("""SELECT person_id, embedding FROM (
             SELECT person_id,embedding,row_number() OVER(PARTITION BY person_id ORDER BY exemplar DESC,rowid DESC) AS n
-            FROM samples WHERE exemplar>0) WHERE n<=8 ORDER BY person_id""")
+            FROM samples WHERE exemplar>0 AND person_id NOT IN (SELECT person FROM matching_participants WHERE face=0)) WHERE n<=8 ORDER BY person_id""")
 
     def matches(self, db, faces):
         revision = one(db, "SELECT gallery_revision FROM metadata")[0]

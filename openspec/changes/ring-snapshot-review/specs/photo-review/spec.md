@@ -121,3 +121,31 @@ The home service SHALL save a selected owner tag independently of matching eligi
 - **THEN** review and undelivered alert recovery retain the suggested identity only if remaining evidence independently met the score and runner-up margin for that observation
 - **AND** when no qualifying evidence survives, the next read removes the suggestion and preserves any owner-confirmed tag
 - **AND** a pre-upgrade suggestion without sample evidence requires reanalysis before it can appear again
+
+#### Scenario: Recover an unsent notification after reanalysis
+- **WHEN** an unsent notification containing a body suggestion is recovered
+- **THEN** recovery reads the receipt, authorized photo, and surviving evidence in one database snapshot
+- **AND** only qualifying samples from the original notification may support its suggestion or score
+- **AND** a later analysis for the same identity cannot supply replacement evidence, including for older receipts without recorded evidence
+- **AND** recovery keeps the original delivery key
+
+### Requirement: Everyday shared review
+Both interfaces SHALL use the same authorized observation edits and owner-recorded consent. The owner MAY grant or withdraw face and body matching together on an explicit tag save. Omitting consent SHALL preserve existing authorization. Withdrawal SHALL remove the participant's review references while retaining manual labels. The MCP client SHALL relay only owner-supplied names and consent and clarify ambiguous targets.
+
+#### Scenario: Review remaining people
+- **WHEN** the owner tags one person in a group through the agent
+- **THEN** the same confirmed name appears in the filtered web gallery and the other unconfirmed people remain in Needs review
+
+#### Scenario: Set aside or restore a photo
+- **WHEN** the owner marks a photo empty or bad, or returns it to the queue
+- **THEN** its queue membership changes without deleting the photo, edits or original capture
+
+#### Scenario: A delayed decision arrives after withdrawal on another photo
+- **WHEN** either client submits a consent change with an outdated person-level consent revision
+- **THEN** the entire save is rejected and the later withdrawal remains effective
+- **AND** replaying a previously committed request cannot grant consent again
+
+#### Scenario: Undo an edited region after withdrawal
+- **WHEN** the owner undoes a change to a selected person's face region
+- **THEN** the previous rectangle and face association are restored for that observation
+- **AND** undo preserves the current person-level consent and does not restore removed references
