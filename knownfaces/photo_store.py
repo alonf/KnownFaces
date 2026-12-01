@@ -1379,6 +1379,8 @@ class PhotoStore(Store):
         ):
             return None
         x, y, w, h = region
+        if min(w, h) < 16:
+            return None
         saved = json.loads(row["face_results"])
         # Existing independent face observations must retain their own correction journal.
         if any(contains(region, f["box"]) for f in saved):
@@ -1386,7 +1388,10 @@ class PhotoStore(Store):
         image = raster(row["original"]).crop((x, y, x + w, y + h))
         encoded = BytesIO()
         image.save(encoded, "JPEG", quality=92)
-        _, faces = self.vision.inspect(encoded.getvalue())
+        try:
+            _, faces = self.vision.inspect(encoded.getvalue())
+        except (ValueError, OSError, cv2.error):
+            return None
         if len(faces) != 1:
             return None
         f = faces[0]

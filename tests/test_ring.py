@@ -2076,6 +2076,16 @@ def test_single_save_regions_consent_and_retry(flow, monkeypatch):
         and poor["faceId"] is None
         and poor["ownerLabel"] == edit["ownerLabel"]
     )
+
+    def failed_crop(self, data):
+        raise ValueError("Unusable synthetic crop")
+
+    monkeypatch.setattr(Vision, "inspect", failed_crop)
+    failed = invoke(
+        "label_person",
+        later | {"revision": poor["revision"], "requestId": str(uuid4())},
+    )["people"][0]
+    assert failed["ownerLabel"] == edit["ownerLabel"] and failed["faceId"] is None
     with store.connection() as db:
         assert db.execute("SELECT count(*) FROM ring_refs").fetchone()[0] == 0
         assert (
