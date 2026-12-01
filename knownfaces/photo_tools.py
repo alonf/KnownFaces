@@ -150,7 +150,7 @@ def register(tool, base, policy):
             saved=saved,
             analyze=compare,
             claim=lambda decision: asyncio.to_thread(
-                store.claim_alert, owner, camera, event, decision
+                store.claim_alert, owner, camera, event, decision, visible=personVisible
             ),
             budget=min(
                 settings.recognition_wait_seconds - age(photoAvailableAt),

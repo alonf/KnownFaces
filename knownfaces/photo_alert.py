@@ -3,22 +3,11 @@
 import asyncio
 
 
-async def prepare(*, saved, analyze, claim, budget, visible):
-    result = {"status": "pending"}
-    if budget > 0:
-        try:
-            async with asyncio.timeout(budget):
-                result = await analyze()
-        except TimeoutError:
-            pass
-        except Exception:
-            result = {"status": "failed"}
+def recognition_fields(result, visible):
     status = result["status"]
     if visible and status == "no_person_detected" and not result.get("dismissed"):
         status = "no_usable_face"
-    decision = {
-        "action": "send_once",
-        "useOriginalPhoto": True,
+    return {
         "status": status,
         "description": {
             "match": "Matched",
@@ -30,21 +19,38 @@ async def prepare(*, saved, analyze, claim, budget, visible):
             "pending": "Recognition unavailable",
             "failed": "Recognition unavailable",
         }[status],
-        **{
-            k: saved[k]
-            for k in (
-                "snapshotId",
-                "reviewUrl",
-                "appUrl",
-                "networkRequirement",
-                "cameraId",
-                "eventId",
-            )
-        },
         "people": result.get("people", []),
         "unlinkedFaces": [
             f for f in result.get("faces", []) if not f["personObservationId"]
         ],
     }
-    key = await claim(decision)
-    return dict(decision, deliveryKey=key) if key else {"action": "already_handled"}
+
+
+async def prepare(*, saved, analyze, claim, budget, visible):
+    result = {"status": "pending"}
+    if budget > 0:
+        try:
+            async with asyncio.timeout(budget):
+                result = await analyze()
+        except TimeoutError:
+            pass
+        except Exception:
+            result = {"status": "failed"}
+    return await claim(
+        {
+            "action": "send_once",
+            "useOriginalPhoto": True,
+            **recognition_fields(result, visible),
+            **{
+                k: saved[k]
+                for k in (
+                    "snapshotId",
+                    "reviewUrl",
+                    "appUrl",
+                    "networkRequirement",
+                    "cameraId",
+                    "eventId",
+                )
+            },
+        }
+    )

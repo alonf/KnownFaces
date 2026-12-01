@@ -121,3 +121,10 @@ The home service SHALL save a selected owner tag independently of matching eligi
 - **THEN** review and undelivered alert recovery retain the suggested identity only if remaining evidence independently met the score and runner-up margin for that observation
 - **AND** when no qualifying evidence survives, the next read removes the suggestion and preserves any owner-confirmed tag
 - **AND** a pre-upgrade suggestion without sample evidence requires reanalysis before it can appear again
+
+#### Scenario: Recover an unsent notification after reanalysis
+- **WHEN** an unsent notification containing a body suggestion is recovered
+- **THEN** recovery reads the receipt, authorized photo, and surviving evidence in one database snapshot
+- **AND** only qualifying samples from the original notification may support its suggestion or score
+- **AND** a later analysis for the same identity cannot supply replacement evidence, including for older receipts without recorded evidence
+- **AND** recovery keeps the original delivery key

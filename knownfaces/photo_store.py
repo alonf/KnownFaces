@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw, ImageOps
 from .store import Conflict, Missing, Store, label, one, timestamp, uid
 from .vision import Face
 from . import body_matching
+from .photo_alert import recognition_fields
 
 MAX_PHOTO = 4 * 1024 * 1024
 MAX_BASE64 = 4 * ((MAX_PHOTO + 2) // 3)
@@ -86,6 +87,13 @@ CREATE TABLE IF NOT EXISTS ring_alerts (
  owner TEXT NOT NULL, location TEXT NOT NULL, camera TEXT NOT NULL, event TEXT NOT NULL, at TEXT NOT NULL,
  delivery_key TEXT NOT NULL UNIQUE, decision TEXT, snapshot TEXT, delivered INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(owner,location,camera,event));
+CREATE TABLE IF NOT EXISTS alert_body_evidence (
+ delivery_key TEXT NOT NULL REFERENCES ring_alerts(delivery_key) ON DELETE CASCADE,
+ snapshot TEXT NOT NULL REFERENCES ring_photos ON DELETE CASCADE, target TEXT NOT NULL, person TEXT NOT NULL,
+ sample_snapshot TEXT NOT NULL, sample_target TEXT NOT NULL, score REAL NOT NULL,
+ PRIMARY KEY(delivery_key,target,sample_snapshot,sample_target),
+ FOREIGN KEY(sample_snapshot,sample_target) REFERENCES person_body_samples(snapshot,target) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS alert_body_sample ON alert_body_evidence(sample_snapshot,sample_target);
 CREATE TABLE IF NOT EXISTS ring_deleted (source_key TEXT PRIMARY KEY, expires TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS ring_tombstone AFTER DELETE ON ring_photos
 BEGIN
@@ -493,7 +501,7 @@ async def retention_loop(store):
 class PhotoStore(Store):
     # Reuse the legacy location column as a per-principal upload namespace.
     # No caller-supplied source identifier authorizes access to a photo.
-    def claim_alert(self, actor, camera, event, decision):
+    def claim_alert(self, actor, camera, event, decision, *, visible=False):
         location = actor
         if (
             actor != owner_id(self.policy)
@@ -504,7 +512,14 @@ class PhotoStore(Store):
             raise ValueError("Event unavailable")
         with self.connection(write=True) as db:
             if decision.get("snapshotId"):
-                authorize_row(db, self.policy, actor, decision["snapshotId"])
+                photo = authorize_row(db, self.policy, actor, decision["snapshotId"])
+                if (photo["camera"], photo["event"]) != (camera, event):
+                    raise ValueError("Snapshot does not belong to this event")
+                if decision["status"] not in ("failed", "pending"):
+                    # Finalize the first notification and capture its supporting samples
+                    # in one transaction. Never promote a timeout or a denied comparison.
+                    record = view(photo, self.policy.photo_review, db)
+                    decision = {**decision, **recognition_fields(record, visible)}
             key = hashlib.sha256(
                 json.dumps([actor, location, camera, event]).encode()
             ).hexdigest()
@@ -521,16 +536,40 @@ class PhotoStore(Store):
                     decision.get("snapshotId"),
                 ),
             ).rowcount
-            return key if inserted else None
+            if not inserted:
+                return {"action": "already_handled"}
+            for item in decision.get("people", []):
+                match = item.get("modelMatch")
+                if match and match.get("modality") == "body":
+                    db.execute(
+                        """INSERT INTO alert_body_evidence
+                        SELECT ?,e.snapshot,e.target,s.person,e.sample_snapshot,e.sample_target,e.score
+                        FROM body_match_evidence e JOIN person_body_samples s
+                        ON (s.snapshot,s.target)=(e.sample_snapshot,e.sample_target)
+                        WHERE e.snapshot=? AND e.target=? AND s.person=?""",
+                        (
+                            key,
+                            decision["snapshotId"],
+                            item["personObservationId"],
+                            match["personId"],
+                        ),
+                    )
+            return dict(decision, deliveryKey=key)
 
     def delivery(self, actor, camera, event, ack):
         with self.connection(write=ack) as db:
+            if not ack:
+                db.execute("BEGIN")
             row = one(
                 db,
                 "SELECT * FROM ring_alerts WHERE owner=? AND location=? AND camera=? AND event=?",
                 (actor, actor, camera, event),
             )
             if ack:
+                db.execute(
+                    "DELETE FROM alert_body_evidence WHERE delivery_key=?",
+                    (row["delivery_key"],),
+                )
                 db.execute(
                     "UPDATE ring_alerts SET delivered=1,decision=NULL WHERE delivery_key=?",
                     (row["delivery_key"],),
@@ -552,14 +591,39 @@ class PhotoStore(Store):
                         p["personObservationId"]: p.get("modelMatch")
                         for p in view(photo, self.policy.photo_review, db)["people"]
                     }
+                    # Old receipts without evidence cannot recover a biometric suggestion.
+                    scores = {
+                        (r["target"], r["person"]): r["score"]
+                        for r in db.execute(
+                            """SELECT e.target,e.person,max(e.score) AS score FROM alert_body_evidence e
+                        JOIN person_body_samples s ON (s.snapshot,s.target)=(e.sample_snapshot,e.sample_target)
+                        JOIN matching_participants m ON m.person=s.person AND m.person=e.person
+                        WHERE e.delivery_key=? AND e.snapshot=? AND m.owner=? AND m.body=1
+                        AND s.model=? AND s.digest<>? GROUP BY e.target,e.person""",
+                            (
+                                row["delivery_key"],
+                                photo["id"],
+                                actor,
+                                body_matching.VERSION,
+                                photo["digest"],
+                            ),
+                        )
+                    }
                     for person in reported:
+                        original = person["modelMatch"]
+                        score = scores.get(
+                            (person["personObservationId"], original["personId"])
+                        )
                         match = current.get(person["personObservationId"])
                         if (
-                            not match
+                            score is None
+                            or not match
                             or match.get("modality") != "body"
-                            or match["personId"] != person["modelMatch"]["personId"]
+                            or match["personId"] != original["personId"]
                         ):
                             match = None
+                        else:
+                            match = dict(original, similarity=round(score, 4))
                         person["modelMatch"] = match
                         if not match:
                             person["modelResult"] = "no_match"

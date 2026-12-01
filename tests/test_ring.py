@@ -396,7 +396,7 @@ def test_budget_preserves_photo_and_urgent_never_waits():
 
         async def claim(decision):
             counts.append("claim")
-            return "key"
+            return dict(decision, deliveryKey="key")
 
         result = await asyncio.wait_for(
             prepare(saved=saved, analyze=slow, claim=claim, budget=0.02, visible=True),
