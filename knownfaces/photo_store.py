@@ -1171,9 +1171,6 @@ class PhotoStore(Store):
                 (sid, key),
             )
             return
-        db.execute(
-            "DELETE FROM person_body_samples WHERE snapshot=? AND target=?", (sid, key)
-        )
         face = body = False
         reasons = []
         if action == "label" and profile and name:
@@ -1201,17 +1198,22 @@ class PhotoStore(Store):
             if profile["body"]:
                 vector, reason = self.body_vector(row, item, people)
                 if vector is not None:
-                    db.execute(
-                        "INSERT INTO person_body_samples VALUES(?,?,?,?,?,?)",
-                        (
-                            sid,
-                            key,
-                            person,
-                            row["digest"],
-                            body_matching.VERSION,
-                            vector.tobytes(),
-                        ),
+                    sample = (
+                        person,
+                        row["digest"],
+                        body_matching.VERSION,
+                        vector.tobytes(),
                     )
+                    existing = db.execute(
+                        "SELECT person,digest,model,vector FROM person_body_samples WHERE snapshot=? AND target=?",
+                        (sid, key),
+                    ).fetchone()
+                    # REPLACE cascades to dependent evidence; an unchanged save must not.
+                    if existing is None or tuple(existing) != sample:
+                        db.execute(
+                            "INSERT OR REPLACE INTO person_body_samples VALUES(?,?,?,?,?,?)",
+                            (sid, key, *sample),
+                        )
                     body = True
                 else:
                     reasons.append(reason)
@@ -1219,6 +1221,11 @@ class PhotoStore(Store):
                 reasons.append("Body matching disabled")
         else:
             reasons.append("No matching opt-in enabled for this save")
+        if not body:
+            db.execute(
+                "DELETE FROM person_body_samples WHERE snapshot=? AND target=?",
+                (sid, key),
+            )
         outcome = dict(
             samples="Face and body"
             if face and body

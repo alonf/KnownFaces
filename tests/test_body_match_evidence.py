@@ -89,6 +89,14 @@ def test_body_match_requires_surviving_evidence():
 
         assert read()["result"] == "possible_body"
         assert read()["modelMatch"]["similarity"] == 1
+        first = tag(first, "Fixture participant")
+        assert read()["modelMatch"]["similarity"] == 1
+        # Existing decisions from the previous release have no sample evidence.
+        with store.connection(write=True) as db:
+            db.execute("DELETE FROM body_match_evidence WHERE snapshot=?", (sid,))
+        assert read()["modelMatch"] is None
+        probe = store.analyze(actor, sid)
+        assert read()["result"] == "possible_body"
         decision = dict(snapshotId=sid, status="possible_body", people=probe["people"])
         key = store.claim_alert(actor, "fixture", "40", decision)
         # The weaker reference remains but never supported the suggestion.
