@@ -1795,3 +1795,222 @@ def test_browser_reference_grant_policy_owner_and_snapshot(flow):
             assert client.post(url, headers=auth(), json=edit).status_code == expected
     with store.connection() as db:
         assert db.execute("SELECT count(*) FROM ring_refs").fetchone()[0] == 0
+
+
+def test_single_tag_matches_body_only_on_an_independent_event(flow, monkeypatch):
+    from uuid import uuid4
+    from knownfaces import body_matching, manage
+    import sys
+
+    invoke, _, store, path = flow
+    monkeypatch.setenv("KF_REMOTE_POLICY", str(path))
+    monkeypatch.setenv("KF_DATA", str(store.path.parent))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "manage",
+            "matching-consent",
+            "--name",
+            "Example participant",
+            "--enable",
+            "face",
+            "body",
+            "--subject-opted-in",
+            "--owner-approved",
+        ],
+    )
+    manage.main()
+    vec = np.zeros(4096, np.float32)
+    vec[0] = 1
+    monkeypatch.setattr(
+        body_matching, "extract", lambda image, box, others: (vec, None)
+    )
+    monkeypatch.setattr(
+        photo_store, "body_boxes", lambda img: [[0, 0, 90, 190], [140, 0, 90, 190]]
+    )
+    photo1 = invoke("submit_photo", upload("two"))
+    args = dict(
+        snapshotId=photo1["snapshotId"],
+        imageRevision=photo1["imageRevision"],
+        revision=0,
+        ownerApproved=True,
+        personObservationId=photo1["people"][1]["personObservationId"],
+        ownerLabel="Example participant",
+        requestId=str(uuid4()),
+    )
+    answer = invoke("label_person", args)
+    selected = answer["people"][1]
+    assert selected["tagOutcome"]["samples"] == "Face and body"
+    assert answer["people"][0] == photo1["people"][0]
+    assert invoke("label_person", args)["people"] == answer["people"]
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM person_body_samples").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM ring_refs").fetchone()[0] == 1
+    monkeypatch.setattr(photo_store, "body_boxes", lambda img: [[5, 5, 90, 190]])
+    probe = invoke("submit_photo", upload("back"))
+    assert probe["status"] == "possible_body"
+    obs = probe["people"][0]
+    assert obs["faceId"] is None and obs["identity"]["name"] == "Example participant"
+    with store.connection() as db:
+        assert not db.execute(
+            "SELECT 1 FROM ring_sightings WHERE snapshot=?", (probe["snapshotId"],)
+        ).fetchone()
+    rejected = invoke(
+        "correct_photo_observation",
+        dict(
+            snapshotId=probe["snapshotId"],
+            imageRevision=probe["imageRevision"],
+            targetId=obs["personObservationId"],
+            revision=obs["revision"],
+            candidateId=obs["identity"]["personId"],
+            action="reject",
+            ownerApproved=True,
+            requestId=str(uuid4()),
+        ),
+    )
+    assert rejected["people"][0]["identity"] is None
+    changed = invoke(
+        "label_person",
+        args
+        | dict(
+            ownerLabel="Other fixture",
+            revision=selected["revision"],
+            requestId=str(uuid4()),
+        ),
+    )
+    assert changed["people"][1]["tagOutcome"]["samples"] == "Tag only"
+    assert changed["people"][0] == photo1["people"][0]
+    assert (
+        invoke("analyze_photo", {"snapshotId": probe["snapshotId"]})["people"][0][
+            "modelMatch"
+        ]
+        is None
+    )
+    with store.connection() as db:
+        assert not db.execute("SELECT 1 FROM person_body_samples").fetchone()
+        assert not db.execute("SELECT 1 FROM ring_refs").fetchone()
+
+
+def test_independent_reference_history_and_full_withdrawal(flow, monkeypatch):
+    from uuid import uuid4
+
+    invoke, _, store, _ = flow
+    monkeypatch.setattr(
+        photo_store, "body_boxes", lambda im: [[0, 0, 100, 160], [5, 5, 110, 170]]
+    )
+    record = invoke("submit_photo", upload("face"))
+    face = record["faces"][0]
+    assert face["personObservationId"] is None
+    args = dict(
+        snapshotId=record["snapshotId"],
+        imageRevision=record["imageRevision"],
+        faceId=face["faceId"],
+        revision=0,
+        ownerApproved=True,
+    )
+    tagged = invoke("label_person", args | dict(ownerLabel="Example name"))
+    added = invoke(
+        "enroll_face",
+        args | dict(revision=tagged["faces"][0]["revision"], subjectOptedIn=True),
+    )
+    enrolled = added["faces"][0]
+    pid = enrolled["reference"]["personId"]
+    assert maintain(store.path, forget=pid)["ring_snapshots"] == 1
+    removed = invoke(
+        "remove_face_reference",
+        args | dict(revision=enrolled["revision"], requestId=str(uuid4())),
+    )
+    assert removed["faces"][0]["ownerLabel"] == "Example name"
+    lo = datetime.now(UTC) - timedelta(days=1)
+    hi = datetime.now(UTC) + timedelta(hours=1)
+    assert store.history(pid, lo.isoformat(), hi.isoformat(), 10)
+    with store.connection() as db:
+        assert (
+            db.execute(
+                "SELECT person FROM ring_sightings WHERE snapshot=?",
+                (record["snapshotId"],),
+            ).fetchone()[0]
+            == pid
+        )
+        assert not db.execute("SELECT 1 FROM ring_refs").fetchone()
+    assert maintain(store.path, forget=pid, apply=True)["ring_snapshots"] == 1
+    assert "error" in invoke("review_photo", {"snapshotId": record["snapshotId"]})
+
+
+def test_weak_and_ambiguous_body_evidence():
+    from knownfaces.body_matching import candidate
+
+    vec = np.array([1.0, 0.0], np.float32)
+
+    def gallery(person, score):
+        return (
+            person,
+            person,
+            np.array([score, (1 - score**2) ** 0.5], np.float32).tobytes(),
+        )
+
+    assert candidate(vec, [gallery("a", 0.7)]) is None
+    assert candidate(vec, [gallery("a", 0.97), gallery("b", 0.95)]) is None
+    assert candidate(vec, [gallery("a", 0.97), gallery("b", 0.8)])["personId"] == "a"
+
+
+def test_body_only_save_resize_and_label_only_without_consent(flow, monkeypatch):
+    from uuid import uuid4
+    from knownfaces import body_matching, manage
+    import sys
+
+    invoke, _, store, path = flow
+    monkeypatch.setenv("KF_REMOTE_POLICY", str(path))
+    monkeypatch.setenv("KF_DATA", str(store.path.parent))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "manage",
+            "matching-consent",
+            "--name",
+            "Example body",
+            "--enable",
+            "body",
+            "--subject-opted-in",
+            "--owner-approved",
+        ],
+    )
+    manage.main()
+    vec = np.zeros(4096, np.float32)
+    vec[1] = 1
+    monkeypatch.setattr(
+        body_matching, "extract", lambda image, box, others: (vec, None)
+    )
+    record = invoke("submit_photo", upload("back"))
+    p = record["people"][0]
+    args = dict(
+        snapshotId=record["snapshotId"],
+        imageRevision=record["imageRevision"],
+        revision=p["revision"],
+        personObservationId=p["personObservationId"],
+        ownerLabel="Example body",
+        ownerApproved=True,
+        requestId=str(uuid4()),
+        box=[2, 6, 95, 180],
+    )
+    result = invoke("label_person", args)
+    assert result["people"][0]["tagOutcome"]["samples"] == "Body only"
+    assert result["people"][0]["box"] == args["box"]
+    assert result["people"][0]["faceId"] is None
+    assert len(invoke("label_person", args)["people"]) == 1
+    monkeypatch.setattr(
+        body_matching,
+        "extract",
+        lambda image, box, others: (None, "Insufficient light or contrast"),
+    )
+    changed = invoke(
+        "label_person",
+        args | dict(revision=result["people"][0]["revision"], requestId=str(uuid4())),
+    )
+    outcome = changed["people"][0]["tagOutcome"]
+    assert (
+        outcome["samples"] == "Tag only"
+        and "Insufficient light or contrast" in outcome["reasons"]
+    )

@@ -154,7 +154,9 @@ async function openRemotePhoto() {
         throw Error(
           "Could not save the label. Reload the photo to check its current label.",
         );
-      await display(await response.json());
+      const updated = await response.json();
+      await display(updated);
+      return updated;
     }
     window.addEventListener(
       "pagehide",

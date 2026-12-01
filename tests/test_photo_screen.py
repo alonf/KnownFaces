@@ -230,18 +230,8 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
                 playwright.expect(page.locator("#review-home")).to_be_hidden()
                 playwright.expect(page.locator("#photo-people li")).to_have_count(2)
                 page.locator("#photo-people button").first.click()
-                use = page.get_by_role("button", name="Use as reference", exact=True)
-                playwright.expect(use).to_be_disabled()
-                page.locator("#reference-opt-in").check()
-                use.click()
-                playwright.expect(page.locator("#status")).to_have_text(
-                    "Face reference saved."
-                )
-                page.locator("#photo-people button").first.click()
-                page.get_by_role("button", name="Remove reference", exact=True).click()
-                playwright.expect(page.locator("#status")).to_contain_text(
-                    "Face reference removed"
-                )
+                page.get_by_role("button", name="Save tag", exact=True).click()
+                playwright.expect(page.locator("#status")).to_contain_text("Tag only")
                 page.get_by_role("link", name="All photos", exact=False).click()
                 page.get_by_role("button", name="Recent", exact=True).click()
                 page.get_by_role("button", name="Load more photos").click()
@@ -286,17 +276,11 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
                 page.locator("#photo-label input[name=ownerLabel]").fill(
                     "Fixture mobile"
                 )
-                create = page.get_by_role(
-                    "button", name="Save tag and use face as reference", exact=True
-                )
-                playwright.expect(create).to_be_disabled()
-                page.locator("#reference-opt-in").check()
-                create.click()
-                playwright.expect(page.locator("#status")).to_have_text(
-                    "Face reference saved."
-                )
+                page.get_by_role("button", name="Save tag", exact=True).click()
+                playwright.expect(page.locator("#status")).to_contain_text("Tag only")
                 current = invoke("review_photo", {"snapshotId": sid})
-                assert current["people"][1]["reference"]["name"] == "Fixture mobile"
+                assert current["people"][1]["ownerLabel"] == "Fixture mobile"
+                assert current["people"][1]["reference"] is None
                 assert current["people"][0]["reference"] is None
             assert not errors
             ctx.close()

@@ -66,6 +66,7 @@ function date(time) {
 }
 const resultNames = {
   match: "Matched",
+  possible_body: "Possible match · body",
   confirmed: "Confirmed by you",
   no_match: "Unknown",
   no_usable_face: "No usable face",
@@ -118,89 +119,57 @@ function showPhoto(review, previewUrl, saveLabel) {
   let selected = null;
   const actions = el("photo-actions");
   actions.hidden = true;
-  const reference = el("reference-controls"),
-    add = el("use-reference"),
-    remove = el("remove-reference"),
-    consent = el("reference-opt-in");
+  const reference = el("reference-controls");
+  const remove = el("remove-reference");
   const canEnroll = review.canEnroll && typeof saveLabel === "function";
   reference.hidden = true;
-  let referenceBusy = false;
-  const referenceRequests = new Map();
-  function referenceState() {
-    const name = editable ? input.value.trim() : selected?.ownerLabel;
-    const active = selected?.reference;
-    reference.hidden = !target;
-    el("reference-state").textContent = active
-      ? "Reference for " + active.name
-      : !selected?.faceId
-        ? review.status === "pending"
-          ? "Face analysis is pending. You can tag this region now."
-          : "This region has no usable saved face. You can still tag it."
-        : canEnroll
-          ? "Use this face only with the person's opt-in."
-          : "Reference access is required to use this face.";
-    add.hidden = !canEnroll || !selected?.faceId || Boolean(active);
-    remove.hidden = !canEnroll || !active;
-    el("reference-consent").hidden = add.hidden;
-    add.textContent =
-      name && name === selected?.ownerLabel
-        ? "Use as reference"
-        : "Save tag and use face as reference";
-    add.disabled = referenceBusy || !name || !consent.checked;
-    remove.disabled = referenceBusy;
-  }
-  consent.onchange = referenceState;
-  input.oninput = () => {
-    consent.checked = false;
-    referenceState();
-  };
-  async function saveReference(operation, item, name) {
-    if (referenceBusy || !item?.faceId || !canEnroll) return;
-    const adding = operation === "add";
-    if (adding && (!consent.checked || !name)) return;
-    referenceBusy = true;
-    referenceState();
-    try {
-      const intent = JSON.stringify([
-        operation,
-        item.faceId,
-        item.revision,
-        name,
-      ]);
-      if (!referenceRequests.has(intent))
-        referenceRequests.set(intent, crypto.randomUUID());
-      await saveLabel({
-        referenceAction: operation,
-        faceId: item.faceId,
-        revision: item.revision,
-        imageRevision: review.imageRevision,
-        ownerApproved: true,
-        subjectOptedIn: adding,
-        ...(adding && name !== item.ownerLabel ? { ownerLabel: name } : {}),
-        requestId: referenceRequests.get(intent),
-      });
-      message(
-        adding
-          ? "Face reference saved."
-          : "Face reference removed. The photo and tag are retained.",
-      );
-    } finally {
-      referenceBusy = false;
-      if (selected === item && !reference.hidden) referenceState();
-    }
-  }
-  add.onclick = run(() =>
-    saveReference(
-      "add",
-      selected,
-      editable ? input.value.trim() : selected?.ownerLabel,
+  const choices = el("tag-identity");
+  choices.replaceChildren(
+    new Option("Enter a name", ""),
+    ...(review.identityChoices || []).map(
+      (p) => new Option(p.name, p.personId),
     ),
   );
+  choices.onchange = () => {
+    if (choices.value) input.value = choices.selectedOptions[0].text;
+  };
+  input.oninput = () => {
+    choices.value = "";
+  };
+  let adjusting = null;
+  function referenceState() {
+    const outcome = selected?.tagOutcome;
+    reference.hidden = !target;
+    el("reference-state").textContent = outcome
+      ? [outcome.samples, ...outcome.reasons].join(" · ")
+      : "";
+    remove.hidden = !canEnroll || !selected?.reference;
+  }
+  async function saveReference(operation, item) {
+    await saveLabel({
+      referenceAction: operation,
+      faceId: item.faceId,
+      revision: item.revision,
+      imageRevision: review.imageRevision,
+      ownerApproved: true,
+      requestId: crypto.randomUUID(),
+    });
+    message("Face reference removed. The photo and tag are retained.");
+  }
   remove.onclick = run(() => saveReference("remove", selected));
+  el("adjust-box").onclick = () => {
+    if (!selected?.personObservationId) return;
+    adjusting = { key: target, item: selected };
+    drawing(true);
+    hint.textContent = "Draw the new bounds for this person.";
+  };
   function choose(key, box, label, item = null) {
+    adjusting = null;
     selected = item;
+    el("adjust-box").hidden = !item?.personObservationId;
     actions.hidden = !editable || !item;
-    el("wrong-match").hidden = item?.result !== "match" || !item.modelMatch;
+    el("wrong-match").hidden =
+      !["match", "possible_body"].includes(item?.result) || !item.modelMatch;
     el("undo-target").hidden = !item?.canUndo;
     drawing(false);
     el("photo-coordinates").open = false;
@@ -208,8 +177,8 @@ function showPhoto(review, previewUrl, saveLabel) {
       form.elements[name].value = "";
     target = key;
     mark(box);
-    input.value = label || "";
-    consent.checked = false;
+    input.value = label || item?.modelMatch?.name || "";
+    choices.value = "";
     referenceState();
     input.disabled = submit.disabled = !editable;
     hint.textContent =
@@ -323,7 +292,11 @@ function showPhoto(review, previewUrl, saveLabel) {
       ["undo-target", "undo"],
     ]) {
       el(id).onclick = run(async () => {
-        if (!selected || (action === "reject" && selected.result !== "match"))
+        if (
+          !selected ||
+          (action === "reject" &&
+            !["match", "possible_body"].includes(selected.result))
+        )
           return;
         const extra =
           action === "reject"
@@ -332,7 +305,8 @@ function showPhoto(review, previewUrl, saveLabel) {
         if (
           action === "reject" &&
           input.value.trim() &&
-          input.value.trim() !== selected.ownerLabel
+          input.value.trim() !== selected.ownerLabel &&
+          input.value.trim() !== selected.modelMatch?.name
         )
           extra.replacementName = input.value.trim();
         await correct(
@@ -373,8 +347,8 @@ function showPhoto(review, previewUrl, saveLabel) {
   draw.onclick = () => {
     const enable = !overlay.classList.contains("drawing");
     drawing(enable);
-    start = pointer = target = selected = null;
-    consent.checked = false;
+    start = pointer = target = selected = adjusting = null;
+    choices.value = "";
     reference.hidden = true;
     actions.hidden = true;
     selection.setAttribute("width", 0);
@@ -427,7 +401,11 @@ function showPhoto(review, previewUrl, saveLabel) {
     if (!start || pointer !== event.pointerId) return;
     const box = rectangle(event);
     start = pointer = null;
-    if (box[2] && box[3]) choose({ box, revision: 0 }, box, "");
+    if (box[2] && box[3]) {
+      if (adjusting)
+        choose({ ...adjusting.key, box }, box, input.value, adjusting.item);
+      else choose({ box, revision: 0 }, box, "");
+    }
   };
   overlay.onpointercancel = () => {
     start = pointer = null;
@@ -437,13 +415,31 @@ function showPhoto(review, previewUrl, saveLabel) {
     if (!target || submit.disabled || !input.value.trim()) return;
     submit.disabled = true;
     try {
-      await saveLabel({
+      const updated = await saveLabel({
         ...target,
+        ...(choices.value ? { identityId: choices.value } : {}),
         requestId: crypto.randomUUID(),
         imageRevision: review.imageRevision,
         ownerLabel: input.value.trim(),
       });
-      hint.textContent = "Label saved.";
+      const key = target.personObservationId || target.faceId;
+      const saved = [
+        ...(updated?.people || []),
+        ...(updated?.faces || []),
+      ].find((p) =>
+        key
+          ? (p.personObservationId || p.faceId) === key
+          : JSON.stringify(p.box) === JSON.stringify(target.box),
+      );
+      message(
+        [
+          "Tag saved",
+          saved?.tagOutcome?.samples,
+          ...(saved?.tagOutcome?.reasons || []),
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      );
     } finally {
       submit.disabled = input.disabled;
     }
@@ -583,6 +579,7 @@ async function openLocalSaved(snapshot) {
         json("POST", selection),
       );
       display(updated);
+      return updated;
     });
   }
   display(review);

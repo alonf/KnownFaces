@@ -25,7 +25,7 @@ Report model matches as suggestions, lookup failures as unavailable, and timeout
 a person but the detector found none, say no usable face. Late results are available on request in the review app.
 For identification, send only the exact event JPEG if useful. Report each effective identity by its name, no_match as Unknown, no_usable_face as No usable face, and failed or pending as Recognition unavailable. Include unlinked faces once. Use correct_photo_observation for a wrong candidate, a non-person detection, or undo. Name a replacement only when the owner supplied it. Labels are owner assertions. Before a label or correction, resolve the exact snapshot and selection. If ambiguous,
 display preview_photo and ask which numbered person. For a missed detection use a box in the original oriented
-pixel coordinates, scaling from the displayed image. Never infer consent to enroll from a request to label a person."""
+pixel coordinates, scaling from the displayed image. Only a locally pre-authorized participant can supply matching examples on Save tag. Never infer consent. Report possible_body only as Possible match: [name] · body in the owner’s private review; it is not a confirmed sighting."""
 
 SCOPES = {
     "knownfaces_app": "knownfaces.read",
@@ -182,7 +182,13 @@ def register(tool, base, policy):
     @tool("review_photo")
     def review(ctx: Context, snapshotId: UUID) -> dict[str, Any]:
         """Read authorized saved results and stable observation IDs. Boxes use EXIF-corrected source pixels [left,top,width,height]."""
-        return store.read(actor(ctx), snapshotId)
+        result = store.read(actor(ctx), snapshotId)
+        if "knownfaces.label" in (
+            set(ctx.request_context.request.state.principal.scopes)
+            & policy.enabled_scopes
+        ):
+            result["identityChoices"] = store.participant_choices(actor(ctx))
+        return result
 
     @tool("preview_photo")
     def preview(
@@ -215,8 +221,9 @@ def register(tool, base, policy):
         box: list[StrictInt] | None = None,
         faceId: UUID | None = None,
         requestId: UUID | None = None,
+        identityId: UUID | None = None,
     ) -> dict[str, Any]:
-        """Save only an explicit owner label, or null to remove it. Select exactly one observation ID or pixel box. Use revision 0 for a new box. If ambiguous show preview and ask before calling."""
+        """Save tag for one selected person. Optionally adjust their box or select an existing identityId. A locally enabled participant supplies eligible face and body samples on this save. Use revision 0 for a new box. Ask if ambiguous."""
         if faceId and personObservationId:
             raise ValueError("Select one person or unlinked face")
         target = personObservationId or faceId
@@ -230,6 +237,7 @@ def register(tool, base, policy):
             ownerLabel,
             ownerApproved,
             request_id=str(requestId) if requestId else None,
+            identity_id=str(identityId) if identityId else None,
         )
 
     @tool("correct_photo_observation")

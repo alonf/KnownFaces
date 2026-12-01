@@ -12,3 +12,8 @@
 - [x] 2.1 Implement effective observations, undo, retries and sighting reconciliation for MCP and browser.
 - [x] 2.2 Redesign the existing photo screen and implement a protected paginated review home.
 - [x] 2.3 Verify synthetic workflows and publish review evidence, MCP schemas and acceptance steps in the PR.
+
+## 3. Matching examples from owner tags
+- [x] 3.1 Add scoped participant opt-in, one-save tagging, separate face/body examples and correction-safe sightings.
+- [x] 3.2 Exercise group selection, evidence quality, independent events and withdrawal with synthetic fixtures.
+- [ ] 3.3 Verify on two different events of an explicitly opted-in participant.

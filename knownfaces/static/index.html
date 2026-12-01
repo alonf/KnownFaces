@@ -58,7 +58,9 @@
               <button id="photo-label-signin" type="button" hidden>
                 Sign in to enable labeling
               </button>
-              <button id="photo-reference-signin" type="button" hidden>Sign in for reference access</button>
+              <button id="photo-reference-signin" type="button" hidden>
+                Sign in for reference access
+              </button>
               <form id="photo-label" hidden>
                 <button id="photo-draw" type="button" aria-pressed="false">
                   Draw a person box
@@ -84,8 +86,16 @@
                     required
                     disabled
                 /></label>
-                <button type="submit" disabled>Save tag only</button>
+                <label
+                  >Existing identity<select id="tag-identity">
+                    <option value="">Enter a name</option>
+                  </select></label
+                >
+                <button type="submit" disabled>Save tag</button>
                 <div id="photo-actions" hidden>
+                  <button type="button" id="adjust-box">
+                    Adjust person box
+                  </button>
                   <button type="button" id="wrong-match">Wrong match</button>
                   <button type="button" id="dismiss-target">
                     Not a person
@@ -95,12 +105,15 @@
                   </button>
                 </div>
               </form>
-              <section id="reference-controls" aria-label="Face reference" hidden>
+              <section
+                id="reference-controls"
+                aria-label="Face reference"
+                hidden
+              >
                 <p id="reference-state" role="status"></p>
-                <label id="reference-consent" hidden><input type="checkbox" id="reference-opt-in" />
-                  This person opted in to using this face for future recognition.</label>
-                <button type="button" id="use-reference" hidden>Use as reference</button>
-                <button type="button" id="remove-reference" hidden>Remove reference</button>
+                <button type="button" id="remove-reference" hidden>
+                  Remove reference
+                </button>
               </section>
               <div id="dismissed-targets"></div>
             </aside>

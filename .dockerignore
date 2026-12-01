@@ -25,5 +25,6 @@
 !knownfaces/static/style.css
 !browser
 !browser/package*.json
+!knownfaces/body_matching.py
 !knownfaces/browser.py
 !knownfaces/static/review-auth.js

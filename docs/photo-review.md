@@ -76,3 +76,21 @@ In **Needs review**, choose **Review people**, or open the exact photo link. Sel
 The MCP equivalent is `enroll_face` with exactly one saved person or face ID, the image and observation revisions, owner approval, subject opt-in and a stable request ID. Include an explicit owner label for the combined operation. A unique authorized library identity with that name can receive additional samples. Ambiguous names require resolution. To stop using a face, choose **Remove reference** or call `remove_face_reference`. The tag and original stay available under the snapshot retention policy. **Wrong match** and **Undo correction** affect the observation journal only.
 
 The home policy and delegated token must both allow `knownfaces.enroll`. A combined tag and enrollment also requires `knownfaces.label`. Remote browser operations additionally require the owner-bound browser view grant. The existing production release profile keeps enrollment disabled. Enabling the feature for that installation requires a separately reviewed owner-specific browser/connector grant and home policy change. Use the exceptional release path for the review route and database changes.
+
+## Save tag and matching consent
+
+In Needs review choose **Review people**, select one numbered person, or draw a missing person. **Adjust person box** changes the selected region. Enter a name or select an existing identity and use **Save tag**. The receipt shows Face and body, Face only, Body only, or Tag only. The same operation is available through `label_person`. The owner must resolve ambiguous people or duplicate names. Each save acts only on that observation.
+
+On the trusted home host, record the participant’s opt-in and the owner’s delegated authorization once for the intended modalities. Run inside the MCP container with its installed policy. Supply its stable ID with `--identity` when names coincide. Only the trusted home operator can set this permission; the label API cannot enable a person or modality.
+
+```sh
+docker exec -it knownfaces-home-mcp-1 python -m knownfaces.manage matching-consent --name "Example participant" --enable face body --subject-opted-in --owner-approved
+```
+
+Omit a modality to disable it and remove its saved review samples. Use an empty `--enable` to disable both. Full identity withdrawal uses the existing `forget` preview and apply. An explicit legacy face enrollment still requires its enrollment grant. The single-save workflow does not require changing live Entra grants. Labels without a matching authorization remain tags. The home database records analysis decisions and corrections through snapshot retention.
+
+### Private body model
+
+Use the GEFF authors’ LTCC CAL checkpoint from their [trained weights](https://github.com/bar371/GEFF#trained-model-weights). Keep it outside the repository. The converter verifies the original SHA-256, loads tensor weights with restricted deserialization, and compares OpenCV and PyTorch outputs. Use CPU PyTorch 2.7.0, torchvision 0.22.0, NumPy 2.2.6, ONNX 1.18.0, and OpenCV 4.12.0.88. Run `python -m scripts.export_body_model ltcc-checkpoint.pth.tar cal-ltcc.onnx` and install the verified ONNX file at `/data/models/cal-ltcc.onnx` in the existing private volume. The service verifies the published build fingerprint. A missing or unusable model yields a reason and leaves tag and face operations available.
+
+Gu et al. train against clothing cues. CAL inference uses RGB, a resized body crop and its horizontal flip. The score is cosine similarity, not a probability. Close runners-up, overlapping crops, insufficient light and face/body disagreements preclude a body suggestion. The thresholds are conservative operating choices; outdoor night and cross-outfit accuracy remain empirical. Record misses and corrections using separate events. A future clip could yield a sharper face and several consistent views of the same track. Compare best still versus short clip for the same consented events, including unknowns and track switches, before adding video intake. [Paper and video benchmark](https://arxiv.org/abs/2204.06890)

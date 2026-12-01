@@ -262,6 +262,19 @@
         "format": "uuid",
         "title": "Snapshotid",
         "type": "string"
+      },
+      "identityId": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Identityid"
       }
     },
     "required": [

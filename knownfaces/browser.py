@@ -28,6 +28,7 @@ class LabelSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
     imageRevision: str = Field(pattern=r"^[a-f0-9]{64}$")
     revision: StrictInt = Field(ge=0)
+    identityId: UUID | None = None
     ownerLabel: str = Field(min_length=1, max_length=200)
     faceId: UUID | None = None
     requestId: UUID | None = None
@@ -199,7 +200,11 @@ def register(app, policy, store, verifier, audit):
 def review_capabilities(store, scopes):
     allowed = store.policy.enabled_scopes & set(scopes)
     return dict(
-        canLabel=LABEL_SCOPE in allowed, canEnroll="knownfaces.enroll" in allowed
+        identityChoices=store.participant_choices(owner_id(store.policy))
+        if LABEL_SCOPE in allowed
+        else [],
+        canLabel=LABEL_SCOPE in allowed,
+        canEnroll="knownfaces.enroll" in allowed,
     )
 
 
@@ -262,6 +267,7 @@ async def write_review(store, actor, sid, request, scopes):
             edit.revision,
             edit.ownerLabel,
             True,
+            identity_id=str(edit.identityId) if edit.identityId else None,
             request_id=str(edit.requestId) if edit.requestId else None,
         )
     except Missing:
