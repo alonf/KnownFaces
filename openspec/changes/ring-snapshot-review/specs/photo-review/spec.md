@@ -128,3 +128,14 @@ The home service SHALL save a selected owner tag independently of matching eligi
 - **AND** only qualifying samples from the original notification may support its suggestion or score
 - **AND** a later analysis for the same identity cannot supply replacement evidence, including for older receipts without recorded evidence
 - **AND** recovery keeps the original delivery key
+
+### Requirement: Everyday shared review
+Both interfaces SHALL use the same authorized observation edits and owner-recorded consent. The owner MAY grant or withdraw face and body matching together on an explicit tag save. Omitting consent SHALL preserve existing authorization. Withdrawal SHALL remove the participant's review references while retaining manual labels. The MCP client SHALL relay only owner-supplied names and consent and clarify ambiguous targets.
+
+#### Scenario: Review remaining people
+- **WHEN** the owner tags one person in a group through the agent
+- **THEN** the same confirmed name appears in the filtered web gallery and the other unconfirmed people remain in Needs review
+
+#### Scenario: Set aside or restore a photo
+- **WHEN** the owner marks a photo empty or bad, or returns it to the queue
+- **THEN** its queue membership changes without deleting the photo, edits or original capture

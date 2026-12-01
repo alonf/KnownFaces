@@ -2022,3 +2022,126 @@ def test_body_only_save_resize_and_label_only_without_consent(flow, monkeypatch)
         outcome["samples"] == "Tag only"
         and "Insufficient light or contrast" in outcome["reasons"]
     )
+
+
+def test_single_save_regions_consent_and_retry(flow, monkeypatch):
+    from uuid import uuid4
+
+    invoke, _, store, _ = flow
+    saved = invoke("submit_photo", upload("face") | {"recognize": False})
+    edit = dict(
+        snapshotId=saved["snapshotId"],
+        imageRevision=saved["imageRevision"],
+        revision=0,
+        ownerApproved=True,
+        ownerLabel="Synthetic participant",
+        requestId=str(uuid4()),
+        box=[0, 0, 118, 190],
+        faceBox=[8, 10, 66, 82],
+        matchingConsent=True,
+    )
+    assert "error" in invoke("label_person", edit | {"faceBox": [200, 10, 66, 82]})
+    record = invoke("label_person", edit)
+    item = record["people"][0]
+    assert item["faceBox"] == edit["faceBox"] and item["faceId"]
+    assert record["faces"][0]["box"] == [28, 35, 24, 32]
+    assert item["tagOutcome"]["samples"] in ("Face only", "Face and body")
+    assert invoke("label_person", edit)["people"] == record["people"]
+    # Correct both regions together, even when the earlier face lies outside the new body.
+    later = edit | dict(
+        personObservationId=item["personObservationId"],
+        box=[140, 0, 118, 190],
+        faceBox=[146, 8, 66, 82],
+        revision=item["revision"],
+        requestId=str(uuid4()),
+    )
+    del later["matchingConsent"]
+    updated = invoke("label_person", later)
+    assert len(updated["faces"]) == 1 and updated["faces"][0]["box"] == [
+        166,
+        33,
+        24,
+        32,
+    ]
+    assert updated["people"][0]["personObservationId"] == item["personObservationId"]
+    # An unusable crop can still be accurately marked and named.
+    tiny = later | dict(
+        faceBox=[146, 8, 5, 6],
+        revision=updated["people"][0]["revision"],
+        requestId=str(uuid4()),
+    )
+    poor = invoke("label_person", tiny)["people"][0]
+    assert (
+        poor["faceBox"] == tiny["faceBox"]
+        and poor["faceId"] is None
+        and poor["ownerLabel"] == edit["ownerLabel"]
+    )
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM ring_refs").fetchone()[0] == 0
+        assert (
+            db.execute("SELECT count(*) FROM matching_consent_events").fetchone()[0]
+            == 1
+        )
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_queue_disposition_auth_revision_and_replay(flow):
+    from uuid import uuid4
+
+    invoke, _, _, path = flow
+    policy = RemotePolicy.load(path)
+    photo = invoke("submit_photo", upload("empty") | {"recognize": False})
+    url = "/v1/photo-review/" + photo["snapshotId"] + "/correct"
+    payload = dict(
+        disposition="bad",
+        revision=0,
+        imageRevision=photo["imageRevision"],
+        requestId=str(uuid4()),
+    )
+
+    def post(write, data):
+        scopes = "knownfaces.photo.view" + (" knownfaces.label" if write else "")
+        token = invoke.token(scopes, azp=str(policy.photo_review.browser_client_id))
+        return invoke.http.post(
+            url, json=data, headers={"Authorization": "Bearer " + token}
+        )
+
+    assert post(False, payload).status_code == 403
+    assert post(True, payload).json()["needsReview"] is False
+    assert post(True, payload).json()["queueRevision"] == 1
+    assert post(True, payload | {"disposition": "restore"}).status_code == 409
+    assert post(True, payload | {"requestId": str(uuid4())}).status_code == 409
+    restored = post(
+        True,
+        payload | {"requestId": str(uuid4()), "revision": 1, "disposition": "restore"},
+    )
+    assert restored.json()["needsReview"] and restored.json()["queueRevision"] == 2
+
+
+def test_owner_resolves_independent_face_with_exact_region(flow, monkeypatch):
+    from uuid import uuid4
+
+    invoke, _, _, _ = flow
+    monkeypatch.setattr(
+        photo_store, "body_boxes", lambda image: [[0, 0, 120, 200], [10, 0, 120, 200]]
+    )
+    saved = invoke("submit_photo", upload("face"))
+    face = saved["faces"][0]
+    assert not face["personObservationId"]
+    left, right = saved["people"]
+    edit = dict(
+        snapshotId=saved["snapshotId"],
+        imageRevision=saved["imageRevision"],
+        personObservationId=left["personObservationId"],
+        revision=left["revision"],
+        ownerLabel="Fixture left",
+        ownerApproved=True,
+        requestId=str(uuid4()),
+        faceBox=face["box"],
+    )
+    assert "error" in invoke("label_person", edit | {"faceBox": [1, 1, 100, 110]})
+    linked = invoke("label_person", edit)
+    assert linked["people"][0]["faceId"] == face["faceId"]
+    assert linked["faces"][0]["personObservationId"] == left["personObservationId"]
+    assert linked["faces"][0]["ownerLabel"] == "Fixture left"
+    assert linked["people"][1] == right

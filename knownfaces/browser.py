@@ -1,6 +1,7 @@
 """Authenticated photo review through the outbound relay."""
 
 import re
+import json
 from pathlib import Path
 from uuid import UUID
 from typing import Literal
@@ -33,6 +34,8 @@ class LabelSelection(BaseModel):
     faceId: UUID | None = None
     requestId: UUID | None = None
     personObservationId: UUID | None = None
+    matchingConsent: StrictBool | None = None
+    faceBox: list[StrictInt] | None = Field(default=None, min_length=4, max_length=4)
     box: list[StrictInt] | None = Field(default=None, min_length=4, max_length=4)
 
 
@@ -45,6 +48,14 @@ class ReferenceSelection(BaseModel):
     ownerApproved: StrictBool
     subjectOptedIn: StrictBool = False
     ownerLabel: str | None = Field(default=None, min_length=1, max_length=200)
+    requestId: UUID
+
+
+class QueueSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    imageRevision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    revision: StrictInt = Field(ge=0)
+    disposition: Literal["bad", "empty", "reviewed", "restore"]
     requestId: UUID
 
 
@@ -238,7 +249,20 @@ async def write_review(store, actor, sid, request, scopes):
             )
             return JSONResponse(dict(result, **review_capabilities(store, scopes)))
         if request.url.path.endswith("/correct"):
-            change = Correction.model_validate_json(body)
+            payload = json.loads(body)
+            if isinstance(payload, dict) and "disposition" in payload:
+                queue = QueueSelection.model_validate(payload)
+                result = await run_in_threadpool(
+                    store.set_queue,
+                    actor,
+                    str(sid),
+                    queue.imageRevision,
+                    queue.revision,
+                    queue.disposition,
+                    str(queue.requestId),
+                )
+                return JSONResponse(dict(result, **review_capabilities(store, scopes)))
+            change = Correction.model_validate(payload)
             result = await run_in_threadpool(
                 store.edit,
                 actor,
@@ -267,6 +291,9 @@ async def write_review(store, actor, sid, request, scopes):
             edit.revision,
             edit.ownerLabel,
             True,
+            consent=edit.matchingConsent,
+            scopes=scopes,
+            face_box=edit.faceBox,
             identity_id=str(edit.identityId) if edit.identityId else None,
             request_id=str(edit.requestId) if edit.requestId else None,
         )

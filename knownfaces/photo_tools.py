@@ -25,7 +25,7 @@ Report model matches as suggestions, lookup failures as unavailable, and timeout
 a person but the detector found none, say no usable face. Late results are available on request in the review app.
 For identification, send only the exact event JPEG if useful. Report each effective identity by its name, no_match as Unknown, no_usable_face as No usable face, and failed or pending as Recognition unavailable. Include unlinked faces once. Use correct_photo_observation for a wrong candidate, a non-person detection, or undo. Name a replacement only when the owner supplied it. Labels are owner assertions. Before a label or correction, resolve the exact snapshot and selection. If ambiguous,
 display preview_photo and ask which numbered person. For a missed detection use a box in the original oriented
-pixel coordinates, scaling from the displayed image. Only a locally pre-authorized participant can supply matching examples on Save tag. Never infer consent. Report possible_body only as Possible match: [name] · body in the owner’s private review; it is not a confirmed sighting."""
+pixel coordinates, scaling from the displayed image. On label_person relay the owner-supplied name. Only pass matchingConsent when the owner explicitly records or withdraws agreement to both face and body matching. Omit it otherwise. Never infer consent. Report possible_body only as Possible match: [name] · body in the owner’s private review; it is not a confirmed sighting."""
 
 SCOPES = {
     "knownfaces_app": "knownfaces.read",
@@ -222,8 +222,10 @@ def register(tool, base, policy):
         faceId: UUID | None = None,
         requestId: UUID | None = None,
         identityId: UUID | None = None,
+        faceBox: list[StrictInt] | None = None,
+        matchingConsent: StrictBool | None = None,
     ) -> dict[str, Any]:
-        """Save tag for one selected person. Optionally adjust their box or select an existing identityId. A locally enabled participant supplies eligible face and body samples on this save. Use revision 0 for a new box. Ask if ambiguous."""
+        """Save tag for one selected person. Optionally adjust their box or select an existing identityId. Use faceBox for a selected face and box for a body, in original oriented pixels. Relay only the supplied name. Use matchingConsent true for explicit agreement to both matching types or false for explicit withdrawal. Omit to preserve consent. Consent changes require enrollment access and a stable requestId. Use revision 0 for a new box. Ask if ambiguous."""
         if faceId and personObservationId:
             raise ValueError("Select one person or unlinked face")
         target = personObservationId or faceId
@@ -237,6 +239,9 @@ def register(tool, base, policy):
             ownerLabel,
             ownerApproved,
             request_id=str(requestId) if requestId else None,
+            scopes=ctx.request_context.request.state.principal.scopes,
+            consent=matchingConsent,
+            face_box=faceBox,
             identity_id=str(identityId) if identityId else None,
         )
 

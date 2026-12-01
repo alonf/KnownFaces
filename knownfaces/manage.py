@@ -7,9 +7,9 @@ import sqlite3
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from .store import timestamp, label
+from .store import label
 from .remote_policy import RemotePolicy
-from .photo_store import owner_id
+from .photo_store import owner_id, set_matching_consent
 
 from .auth import Access
 from .retention import maintain
@@ -91,34 +91,8 @@ def main():
                 "INSERT OR IGNORE INTO photo_reference_people VALUES(?,?)",
                 (person, owner),
             )
-            db.execute(
-                """INSERT INTO matching_participants VALUES(?,?,?,?,?) ON CONFLICT(person) DO UPDATE SET
-                face=excluded.face,body=excluded.body,approved_at=excluded.approved_at WHERE owner=excluded.owner""",
-                (
-                    person,
-                    owner,
-                    int("face" in args.enable),
-                    int("body" in args.enable),
-                    timestamp(),
-                ),
-            )
-            if "body" not in args.enable:
-                db.execute("DELETE FROM person_body_samples WHERE person=?", (person,))
-            if "face" not in args.enable:
-                db.execute(
-                    "DELETE FROM samples WHERE id IN (SELECT sample FROM ring_refs WHERE person=? AND owner=?)",
-                    (person, owner),
-                )
-                db.execute("UPDATE metadata SET gallery_revision=gallery_revision+1")
-            db.execute(
-                "INSERT INTO matching_consent_events VALUES(?,?,?,?,?)",
-                (
-                    person,
-                    owner,
-                    timestamp(),
-                    int("face" in args.enable),
-                    int("body" in args.enable),
-                ),
+            set_matching_consent(
+                db, owner, person, "face" in args.enable, "body" in args.enable
             )
         print(json.dumps({"personId": person, "enabled": args.enable}))
         return

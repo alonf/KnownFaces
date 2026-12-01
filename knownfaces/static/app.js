@@ -65,7 +65,7 @@ function date(time) {
   return time ? new Date(time).toLocaleString() : "No camera sightings";
 }
 const resultNames = {
-  match: "Matched",
+  match: "Suggested face match",
   possible_body: "Possible match · body",
   confirmed: "Confirmed by you",
   no_match: "Unknown",
@@ -76,7 +76,7 @@ const resultNames = {
 };
 function reviewWritePath(selection) {
   if (selection.referenceAction) return "/reference";
-  return selection.action ? "/correct" : "/label";
+  return selection.action || selection.disposition ? "/correct" : "/label";
 }
 function showPhoto(review, previewUrl, saveLabel) {
   const items = [
@@ -89,14 +89,22 @@ function showPhoto(review, previewUrl, saveLabel) {
   el("photo-preview").src = previewUrl;
   el("photo-event").textContent = [
     date(review.capturedAt),
+    { bad: "Marked bad", empty: "Marked empty", reviewed: "Marked reviewed" }[
+      review.disposition
+    ],
     items.length > 1 && review.needsReview
       ? "Needs review"
       : resultNames[review.status],
-  ].join(" · ");
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const selection = el("photo-selection");
   const form = el("photo-label");
   const overlay = el("photo-overlay");
   const draw = el("photo-draw");
+  const faceMark = el("photo-face-selection");
+  faceMark.setAttribute("width", 0);
+  el("adjust-face").hidden = true;
   const hint = el("photo-hint");
   const input = form.elements.ownerLabel;
   const submit = form.querySelector('[type="submit"]');
@@ -126,15 +134,68 @@ function showPhoto(review, previewUrl, saveLabel) {
   const choices = el("tag-identity");
   choices.replaceChildren(
     new Option("Enter a name", ""),
-    ...(review.identityChoices || []).map(
-      (p) => new Option(p.name, p.personId),
+    ...(review.identityChoices || [])
+      .filter((p) => p.personId)
+      .map((p) => new Option(p.name, p.personId)),
+  );
+  const consent = el("matching-consent");
+  const profiles = review.identityChoices || [];
+  el("known-names").replaceChildren(
+    ...[...new Set(profiles.map((p) => p.name))].map(
+      (name) => new Option(name),
     ),
   );
+  let consentChanged = false;
+  function consentState() {
+    const sameName = profiles.filter((p) => p.name === input.value.trim());
+    const profile = choices.value
+      ? profiles.find((p) => p.personId === choices.value)
+      : sameName.length === 1
+        ? sameName[0]
+        : null;
+    consent.checked = Boolean(profile?.matchingConsent);
+    consent.indeterminate = Boolean(profile?.partialConsent);
+    consentChanged = false;
+    consent.disabled = !canEnroll || !target;
+    el("consent-note").textContent = profile?.partialConsent
+      ? "Existing consent covers one matching type."
+      : "";
+  }
+  consent.onchange = () => {
+    consentChanged = true;
+    el("consent-note").textContent = consent.checked
+      ? "Save records consent for both matching types."
+      : "Save withdraws consent and removes this person's matching references.";
+  };
+  consentState();
+  el("queue-actions").hidden = !editable;
+  for (const button of el("queue-actions").querySelectorAll("button")) {
+    const disposition = button.dataset.state;
+    button.hidden =
+      disposition === "restore"
+        ? review.needsReview
+        : review.disposition === disposition;
+    button.onclick = run(async () => {
+      const updated = await saveLabel({
+        disposition,
+        revision: review.queueRevision,
+        imageRevision: review.imageRevision,
+        requestId: crypto.randomUUID(),
+      });
+      message(
+        updated.needsReview
+          ? "Returned to Needs review."
+          : "Saved in All photos.",
+      );
+    });
+  }
   choices.onchange = () => {
     if (choices.value) input.value = choices.selectedOptions[0].text;
+    consentState();
   };
   input.oninput = () => {
     choices.value = "";
+    consentState();
   };
   let adjusting = null;
   function referenceState() {
@@ -158,15 +219,20 @@ function showPhoto(review, previewUrl, saveLabel) {
   }
   remove.onclick = run(() => saveReference("remove", selected));
   el("adjust-box").onclick = () => {
-    if (!selected?.personObservationId) return;
+    if (!selected) return;
     adjusting = { key: target, item: selected };
     drawing(true);
     hint.textContent = "Draw the new bounds for this person.";
   };
+  el("adjust-face").onclick = () => {
+    adjusting = { key: target, item: selected, face: true };
+    drawing(true);
+    hint.textContent = "Draw the face region for this person.";
+  };
   function choose(key, box, label, item = null) {
     adjusting = null;
     selected = item;
-    el("adjust-box").hidden = !item?.personObservationId;
+    el("adjust-box").hidden = !item;
     actions.hidden = !editable || !item;
     el("wrong-match").hidden =
       !["match", "possible_body"].includes(item?.result) || !item.modelMatch;
@@ -176,9 +242,22 @@ function showPhoto(review, previewUrl, saveLabel) {
     for (const name of ["left", "top", "width", "height"])
       form.elements[name].value = "";
     target = key;
-    mark(box);
+    mark(key.box || item?.box || box);
+    const faceRegion =
+      key.faceBox ||
+      item?.faceBox ||
+      review.faces?.find((f) => f.faceId === item?.faceId)?.box;
+    faceMark.setAttribute("width", 0);
+    if (faceRegion)
+      ["x", "y", "width", "height"].forEach((attr, i) =>
+        faceMark.setAttribute(attr, faceRegion[i]),
+      );
+    el("adjust-face").hidden = !editable;
     input.value = label || item?.modelMatch?.name || "";
     choices.value = "";
+    if (item?.ownerLabel && item.identity?.personId)
+      choices.value = item.identity.personId;
+    consentState();
     referenceState();
     input.disabled = submit.disabled = !editable;
     hint.textContent =
@@ -348,7 +427,10 @@ function showPhoto(review, previewUrl, saveLabel) {
     const enable = !overlay.classList.contains("drawing");
     drawing(enable);
     start = pointer = target = selected = adjusting = null;
+    el("adjust-face").hidden = true;
+    faceMark.setAttribute("width", 0);
     choices.value = "";
+    consentState();
     reference.hidden = true;
     actions.hidden = true;
     selection.setAttribute("width", 0);
@@ -402,25 +484,47 @@ function showPhoto(review, previewUrl, saveLabel) {
     const box = rectangle(event);
     start = pointer = null;
     if (box[2] && box[3]) {
-      if (adjusting)
-        choose({ ...adjusting.key, box }, box, input.value, adjusting.item);
-      else choose({ box, revision: 0 }, box, "");
+      if (adjusting) {
+        const name = input.value,
+          checked = consent.checked,
+          changed = consentChanged,
+          identity = choices.value;
+        choose(
+          { ...adjusting.key, [adjusting.face ? "faceBox" : "box"]: box },
+          box,
+          name,
+          adjusting.item,
+        );
+        choices.value = identity;
+        consent.checked = checked;
+        consentChanged = changed;
+      } else choose({ box, revision: 0 }, box, "");
     }
   };
   overlay.onpointercancel = () => {
     start = pointer = null;
     selection.setAttribute("width", 0);
   };
+  let pendingSave;
   form.onsubmit = run(async () => {
     if (!target || submit.disabled || !input.value.trim()) return;
     submit.disabled = true;
     try {
-      const updated = await saveLabel({
+      const edit = {
         ...target,
         ...(choices.value ? { identityId: choices.value } : {}),
-        requestId: crypto.randomUUID(),
+        ...(canEnroll && consentChanged
+          ? { matchingConsent: consent.checked }
+          : {}),
         imageRevision: review.imageRevision,
         ownerLabel: input.value.trim(),
+      };
+      const intent = JSON.stringify(edit);
+      if (pendingSave?.intent !== intent)
+        pendingSave = { intent, requestId: crypto.randomUUID() };
+      const updated = await saveLabel({
+        ...edit,
+        requestId: pendingSave.requestId,
       });
       const key = target.personObservationId || target.faceId;
       const saved = [
@@ -445,6 +549,21 @@ function showPhoto(review, previewUrl, saveLabel) {
     }
   });
 }
+function photoHref(local, sid) {
+  return (local ? "/?snapshot=" : "/photos/") + encodeURIComponent(sid);
+}
+function nextFromPhoto(review, local, getOptions) {
+  el("next-photo").onclick = run(async () => {
+    const res = await fetch(
+      "/v1/photo-review/pages/recent/" + review.nextPhotosCursor,
+      await getOptions(),
+    );
+    if (!res.ok) throw Error("Could not load the next photo.");
+    const next = (await res.json()).items[0];
+    if (next) location.assign(photoHref(local, next.snapshotId));
+    else message("You have reached the last photo.");
+  });
+}
 async function showReviewHome(fetchOptions, local, openSaved) {
   document.title = "Photo review · KnownFaces";
   el("directory").hidden = false;
@@ -453,7 +572,42 @@ async function showReviewHome(fetchOptions, local, openSaved) {
     cursor,
     reloadRequired = false,
     loading = false;
-  const urls = [];
+  const urls = [],
+    listed = [];
+  const filters = el("review-filters");
+  let filter = {};
+  function matches(item) {
+    const names = item.confirmedNames || [];
+    const captured = new Date(item.capturedAt);
+    const day = [
+      captured.getFullYear(),
+      String(captured.getMonth() + 1).padStart(2, "0"),
+      String(captured.getDate()).padStart(2, "0"),
+    ].join("-");
+    return (
+      (section !== "tagged" || names.length) &&
+      (!filter.person ||
+        names.some((n) => n.toLocaleLowerCase().includes(filter.person))) &&
+      (!filter.camera ||
+        item.cameraId.toLocaleLowerCase().includes(filter.camera)) &&
+      (!filter.day || filter.day === day)
+    );
+  }
+  async function openItem(index) {
+    await openSaved(listed[index]);
+    el("review-home").hidden = true;
+    el("photo-title").focus();
+    el("next-photo").onclick = run(async () => {
+      if (index + 1 >= listed.length && cursor) await page(section, true);
+      if (index + 1 < listed.length) await openItem(index + 1);
+      else
+        message(
+          reloadRequired
+            ? "Reload the gallery to continue."
+            : "You have reached the last photo in this view.",
+        );
+    });
+  }
   window.addEventListener(
     "pagehide",
     () => {
@@ -478,6 +632,7 @@ async function showReviewHome(fetchOptions, local, openSaved) {
         cursor = null;
         reloadRequired = false;
         el("review-empty").textContent = "";
+        listed.length = 0;
         grid.replaceChildren();
         urls.splice(0).forEach((u) => URL.revokeObjectURL(u));
       }
@@ -485,71 +640,90 @@ async function showReviewHome(fetchOptions, local, openSaved) {
         b.disabled = true;
         b.setAttribute("aria-pressed", String(b.dataset.section === section));
       });
-      const options = await fetchOptions();
-      const res = await fetch(
-        "/v1/photo-review/pages/" + section + (cursor ? "/" + cursor : ""),
-        options,
-      );
-      if (local && res.status === 401) {
-        signed(false);
-        throw Error("Sign in");
-      }
-      if (more && [400, 404, 422].includes(res.status)) {
-        cursor = null;
-        reloadRequired = true;
-        el("review-empty").textContent =
-          "This page link is no longer valid. Reload the photo list to continue.";
-        return;
-      }
-      if (!res.ok) throw Error("Photo list is unavailable for this account.");
-      const collection = await res.json();
-      cursor = collection.next;
-      await Promise.all(
-        collection.items.map(async (item) => {
-          const a = document.createElement("a"),
-            img = new Image();
-          a.className = "review-card";
-          a.href = local
-            ? "/?snapshot=" + encodeURIComponent(item.snapshotId)
-            : "/photos/" + encodeURIComponent(item.snapshotId);
-          img.alt = "";
-          a.append(
-            img,
-            text("strong", item.cameraId || "Saved photo"),
-            text(
-              "small",
-              date(item.capturedAt) +
-                " · " +
-                (item.needsReview ? "Needs review" : resultNames[item.status]),
-            ),
-          );
-          if (section === "needs-review" && openSaved) {
-            const card = document.createElement("article");
-            const select = text("button", "Review people");
-            select.type = "button";
-            select.onclick = run(async () => {
-              await openSaved(item.snapshotId);
-              el("review-home").hidden = true;
-              el("photo-title").focus();
-            });
-            card.append(a, select);
-            grid.append(card);
-          } else grid.append(a);
-          const image = await fetch(
-            "/v1/photo-review/" + item.snapshotId + "/preview",
-            options,
-          );
-          if (image.ok) {
-            const u = URL.createObjectURL(await image.blob());
-            urls.push(u);
-            img.src = u;
-          }
-        }),
-      );
+      const filtered =
+        section === "tagged" || filter.day || filter.person || filter.camera;
+      const before = listed.length;
+      do {
+        const options = await fetchOptions();
+        const res = await fetch(
+          "/v1/photo-review/pages/" +
+            (section === "tagged" ? "recent" : section) +
+            (cursor ? "/" + cursor : ""),
+          options,
+        );
+        if (local && res.status === 401) {
+          signed(false);
+          throw Error("Sign in");
+        }
+        if ((more || cursor) && [400, 404, 422].includes(res.status)) {
+          cursor = null;
+          reloadRequired = true;
+          el("review-empty").textContent =
+            "This page link is no longer valid. Reload the photo list to continue.";
+          return;
+        }
+        if (!res.ok) throw Error("Photo list is unavailable for this account.");
+        const collection = await res.json();
+        cursor = collection.next;
+        await Promise.all(
+          collection.items.filter(matches).map(async (item) => {
+            const index = listed.push(item.snapshotId) - 1;
+            const a = document.createElement("a"),
+              img = new Image();
+            a.className = "review-card";
+            a.href = local
+              ? "/?snapshot=" + encodeURIComponent(item.snapshotId)
+              : "/photos/" + encodeURIComponent(item.snapshotId);
+            img.alt = "";
+            a.append(
+              img,
+              text("strong", item.cameraId || "Saved photo"),
+              text(
+                "small",
+                date(item.capturedAt) +
+                  " · " +
+                  (item.needsReview
+                    ? "Needs review"
+                    : resultNames[item.status]),
+              ),
+            );
+            if (item.confirmedNames?.length)
+              a.append(text("small", item.confirmedNames.join(" · ")));
+            if (["bad", "empty", "reviewed"].includes(item.disposition))
+              a.append(
+                text(
+                  "small",
+                  {
+                    bad: "Marked bad",
+                    empty: "Marked empty",
+                    reviewed: "Reviewed",
+                  }[item.disposition],
+                ),
+              );
+            if (openSaved) {
+              const card = document.createElement("article");
+              const select = text("button", "Review people");
+              select.type = "button";
+              select.onclick = run(() => openItem(index));
+              card.append(a, select);
+              grid.append(card);
+            } else grid.append(a);
+            const image = await fetch(
+              "/v1/photo-review/" + item.snapshotId + "/preview",
+              options,
+            );
+            if (image.ok) {
+              const u = URL.createObjectURL(await image.blob());
+              urls.push(u);
+              img.src = u;
+            }
+          }),
+        );
+      } while (filtered && cursor && listed.length - before < 12);
       el("review-empty").textContent = grid.children.length
         ? ""
-        : section === "recent"
-          ? "No saved photos."
+        : filtered || section === "recent"
+          ? "No photos match this view."
           : "No photos need review.";
     } finally {
       buttons.forEach((b) => (b.disabled = false));
@@ -564,12 +738,31 @@ async function showReviewHome(fetchOptions, local, openSaved) {
   el("review-tabs")
     .querySelectorAll("button")
     .forEach((b) => (b.onclick = run(() => page(b.dataset.section))));
+  filters.onsubmit = run(async () => {
+    if (loading) return;
+    filter = Object.fromEntries(
+      [...new FormData(filters)].map(([k, v]) => [
+        k,
+        v.trim().toLocaleLowerCase(),
+      ]),
+    );
+    await page(section);
+  });
+  filters.onreset = () => {
+    if (loading) return;
+    filter = {};
+    run(() => page(section))();
+  };
   el("review-more").onclick = run(() => page(section, Boolean(cursor)));
   await page("needs-review");
 }
 async function openLocalSaved(snapshot) {
   const url = "/v1/photo-review/" + encodeURIComponent(snapshot);
   const review = await api(url);
+  nextFromPhoto(review, true, async () => ({
+    credentials: "same-origin",
+    cache: "no-store",
+  }));
   signed(true);
   document.body.classList.add("local-review");
   function display(record) {

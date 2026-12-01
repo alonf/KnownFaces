@@ -30,7 +30,7 @@ class RemoteStore(Store):
         return db.execute(
             """SELECT person_id,embedding FROM (
             SELECT person_id,embedding,row_number() OVER(PARTITION BY person_id ORDER BY rowid DESC) AS n
-            FROM samples WHERE snapshot_id IS NULL AND exemplar=2
+            FROM samples WHERE snapshot_id IS NULL AND exemplar=2 AND person_id NOT IN (SELECT person FROM matching_participants WHERE face=0)
             AND person_id IN (SELECT value FROM json_each(?))) WHERE n<=8 ORDER BY person_id""",
             (json.dumps(list(self.aliases)),),
         )

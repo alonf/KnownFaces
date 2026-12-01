@@ -50,6 +50,61 @@ def courtyard():
     return out.getvalue()
 
 
+def route_browser(page, invoke, policy, recent_requests=None):
+    origin = policy.resource.removesuffix("/mcp")
+
+    def dispatch(route):
+        req = route.request
+        parsed = urlsplit(req.url)
+        assert req.url.startswith(origin + "/")
+        if parsed.path == "/static/msal-browser.min.js":
+            # Replace only the external identity client. API traffic uses verified,
+            # ephemeral RSA-signed fixture tokens and the actual browser endpoints.
+            token = invoke.token(
+                "knownfaces.photo.view knownfaces.label knownfaces.enroll",
+                azp=str(policy.photo_review.browser_client_id),
+            )
+            js = """window.msal={PublicClientApplication:class {
+              async initialize(){} async handleRedirectPromise(){
+                if(location.pathname==='/photos/auth')return {account:{},state:sessionStorage.dest};}
+              setActiveAccount(){sessionStorage.owner='1'} getActiveAccount(){return sessionStorage.owner?{}:null}
+              async loginRedirect(r){sessionStorage.dest=r.state;location.replace('/photos/auth')}
+              async acquireTokenSilent(){return {accessToken:TOKEN}}
+            }}""".replace("TOKEN", json.dumps(token))
+            route.fulfill(body=js, content_type="application/javascript")
+            return
+        headers = {
+            k: v
+            for k, v in req.headers.items()
+            if k in ("authorization", "origin", "content-type")
+        }
+        res = invoke.http.request(
+            req.method,
+            parsed.path,
+            headers=headers,
+            content=req.post_data_buffer,
+        )
+        body = res.content
+        if recent_requests is not None and parsed.path.startswith(
+            "/v1/photo-review/pages/recent"
+        ):
+            recent_requests.append(parsed.path)
+            if len(recent_requests) == 1:
+                # Simulate a stale cursor from an earlier page response.
+                body = json.dumps(res.json() | {"next": "v1_" + "A" * 107}).encode()
+        route.fulfill(
+            status=res.status_code,
+            headers={
+                k: v
+                for k, v in res.headers.items()
+                if k not in ("content-length", "content-encoding")
+            },
+            body=body,
+        )
+
+    page.route("**/*", dispatch)
+
+
 @pytest.mark.parametrize("flow", ["internet"], indirect=True)
 def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: F811
     playwright = pytest.importorskip("playwright.sync_api")
@@ -110,7 +165,6 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
     )
     assert record["people"][0]["result"] == "confirmed"
     assert record["people"][0]["modelMatch"]["personId"] == candidate
-    origin = policy.resource.removesuffix("/mcp")
     output = Path(os.getenv("KF_REVIEW_SCREENSHOTS", tmp_path))
     output.mkdir(exist_ok=True, parents=True)
     version = "2026-07-28"
@@ -172,56 +226,7 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
 
             recent_requests = []
 
-            def dispatch(route):
-                req = route.request
-                parsed = urlsplit(req.url)
-                assert req.url.startswith(origin + "/")
-                if parsed.path == "/static/msal-browser.min.js":
-                    # Replace only the external identity client. API traffic uses verified,
-                    # ephemeral RSA-signed fixture tokens and the actual browser endpoints.
-                    token = invoke.token(
-                        "knownfaces.photo.view knownfaces.label knownfaces.enroll",
-                        azp=str(policy.photo_review.browser_client_id),
-                    )
-                    js = """window.msal={PublicClientApplication:class {
-                      async initialize(){} async handleRedirectPromise(){
-                        if(location.pathname==='/photos/auth')return {account:{},state:sessionStorage.dest};}
-                      setActiveAccount(){sessionStorage.owner='1'} getActiveAccount(){return sessionStorage.owner?{}:null}
-                      async loginRedirect(r){sessionStorage.dest=r.state;location.replace('/photos/auth')}
-                      async acquireTokenSilent(){return {accessToken:TOKEN}}
-                    }}""".replace("TOKEN", json.dumps(token))
-                    route.fulfill(body=js, content_type="application/javascript")
-                    return
-                headers = {
-                    k: v
-                    for k, v in req.headers.items()
-                    if k in ("authorization", "origin", "content-type")
-                }
-                res = invoke.http.request(
-                    req.method,
-                    parsed.path,
-                    headers=headers,
-                    content=req.post_data_buffer,
-                )
-                body = res.content
-                if parsed.path.startswith("/v1/photo-review/pages/recent"):
-                    recent_requests.append(parsed.path)
-                    if len(recent_requests) == 1:
-                        # Simulate a stale cursor from an earlier page response.
-                        body = json.dumps(
-                            res.json() | {"next": "v1_" + "A" * 107}
-                        ).encode()
-                route.fulfill(
-                    status=res.status_code,
-                    headers={
-                        k: v
-                        for k, v in res.headers.items()
-                        if k not in ("content-length", "content-encoding")
-                    },
-                    body=body,
-                )
-
-            page.route("**/*", dispatch)
+            route_browser(page, invoke, policy, recent_requests)
             home = invoke("knownfaces_app", {})["appUrl"]
             page.goto(saved["reviewUrl"] if mobile else home)
             if not mobile:
@@ -233,7 +238,7 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
                 page.get_by_role("button", name="Save tag", exact=True).click()
                 playwright.expect(page.locator("#status")).to_contain_text("Tag only")
                 page.get_by_role("link", name="All photos", exact=False).click()
-                page.get_by_role("button", name="Recent", exact=True).click()
+                page.get_by_role("button", name="All photos", exact=True).click()
                 page.get_by_role("button", name="Load more photos").click()
                 playwright.expect(
                     page.get_by_role("status").filter(has_text="Reload the photo list")
@@ -284,4 +289,174 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
                 assert current["people"][0]["reference"] is None
             assert not errors
             ctx.close()
+        browser.close()
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_ten_person_shared_review_day(flow, monkeypatch):
+    from uuid import uuid4
+    import numpy as np
+    from knownfaces import body_matching
+    from test_ring import photo
+
+    pw = pytest.importorskip("playwright.sync_api")
+    invoke, _, store, policyfile = flow
+    policy = RemotePolicy.load(policyfile)
+    home = invoke("knownfaces_app", {})["appUrl"]
+    monkeypatch.setattr(
+        photo_store,
+        "body_boxes",
+        lambda im: (
+            [[0, 0, 110, 200], [150, 0, 100, 200]]
+            if im.getpixel((0, 0))[0] > 150
+            else []
+        ),
+    )
+    vector = np.eye(1, 4096, dtype=np.float32)[0]
+    monkeypatch.setattr(body_matching, "extract", lambda *args: (vector, None))
+
+    def event(i):
+        return invoke(
+            "submit_photo",
+            upload(str(i), "Test camera")
+            | {"imageBase64": base64.b64encode(photo((200 + i, 0, 0))).decode()},
+        )
+
+    def tag(record, index, name, **extra):
+        item = record["people"][index]
+        return dict(
+            snapshotId=record["snapshotId"],
+            imageRevision=record["imageRevision"],
+            revision=item["revision"],
+            personObservationId=item["personObservationId"],
+            ownerLabel=name,
+            ownerApproved=True,
+            requestId=str(uuid4()),
+            **extra,
+        )
+
+    def read(record):
+        return invoke("review_photo", {"snapshotId": record["snapshotId"]})
+
+    first = event(1)
+    grant = tag(first, 0, "Fixture One", matchingConsent=True)
+    assert "error" in invoke("label_person", grant, "knownfaces.label")
+    assert read(first)["confirmedNames"] == []
+    result = invoke("label_person", grant)
+    assert result["people"][0]["tagOutcome"]["samples"] == "Face and body"
+    assert invoke("label_person", grant)["people"] == result["people"]
+    assert "error" in invoke("label_person", grant | {"matchingConsent": False})
+    records = [first] + [event(i) for i in range(2, 6)]
+    second = records[1]
+    assert (
+        invoke("label_person", tag(second, 1, "Fixture Two"))["people"][1][
+            "tagOutcome"
+        ]["samples"]
+        == "Tag only"
+    )
+    assert not second["people"][1]["faceId"]
+    empty = invoke(
+        "submit_photo", upload("empty", "Empty camera") | {"recognize": False}
+    )
+    with pw.sync_playwright() as w:
+        browser = w.chromium.launch(
+            channel=os.getenv(
+                "KF_TEST_BROWSER", "msedge" if os.name == "nt" else "chrome"
+            )
+        )
+        page = browser.new_page()
+        route_browser(page, invoke, policy)
+        for record, idx, name in [
+            (first, 1, "Fixture Three"),
+            (records[2], 0, "Fixture Four"),
+            (records[3], 1, "Fixture Five"),
+        ]:
+            page.goto(record["reviewUrl"])
+            page.locator("#photo-people button").nth(idx).click()
+            if name == "Fixture Four":
+                pw.expect(page.locator("#wrong-match")).to_be_visible()
+                page.locator("#wrong-match").click()
+                pw.expect(page.locator("#photo-hint")).to_have_text("Correction saved.")
+                page.locator("#photo-people button").nth(idx).click()
+            page.locator("[name=ownerLabel]").fill(name)
+            pw.expect(page.locator("#matching-consent")).not_to_be_checked()
+            page.get_by_role("button", name="Save tag", exact=True).click()
+            pw.expect(page.locator("#status")).to_contain_text("Tag saved")
+        expected = {
+            "Fixture One",
+            "Fixture Two",
+            "Fixture Three",
+            "Fixture Four",
+            "Fixture Five",
+        }
+        assert (
+            set().union(*(set(read(r)["confirmedNames"]) for r in records)) == expected
+        )
+        page.goto(home)
+        pw.expect(page.locator(".review-card")).to_have_count(5)
+        page.get_by_role("button", name="Tagged", exact=True).click()
+        pw.expect(page.locator(".review-card")).to_have_count(4)
+        for name in expected:
+            pw.expect(page.locator("#review-grid")).to_contain_text(name)
+        # Continue within the selected collection, including a partially tagged group.
+        cards = page.locator(".review-card")
+        next_sid = cards.nth(1).get_attribute("href").split("/")[-1]
+        page.get_by_role("button", name="Review people", exact=True).first.click()
+        page.get_by_role("button", name="Next photo", exact=True).click()
+        pw.expect(page.locator("#photo-people")).to_contain_text(
+            read({"snapshotId": next_sid})["confirmedNames"][0]
+        )
+        page.goto(home)
+        page.get_by_role("button", name="Tagged", exact=True).click()
+        page.locator("#review-filters [name=camera]").fill("absent camera")
+        page.get_by_role("button", name="Filter", exact=True).click()
+        pw.expect(page.locator("#review-empty")).to_contain_text("No photos match")
+        page.locator("#review-filters [name=camera]").fill("Test camera")
+        page.locator("#review-filters [name=day]").fill("2001-01-01")
+        page.get_by_role("button", name="Filter", exact=True).click()
+        pw.expect(page.locator(".review-card")).to_have_count(0)
+        page.locator("#review-filters [name=day]").fill("")
+        page.locator("#review-filters [name=person]").fill("Five")
+        page.get_by_role("button", name="Filter", exact=True).click()
+        pw.expect(page.locator(".review-card")).to_have_count(1)
+        assert read(records[3])["needsReview"] and not read(first)["needsReview"]
+        page.goto(empty["reviewUrl"])
+        page.get_by_role("button", name="No one in this photo").click()
+        pw.expect(page.locator("#status")).to_contain_text("Saved in All photos")
+        assert not read(empty)["needsReview"]
+        page.goto(home)
+        pw.expect(page.locator(".review-card")).to_have_count(4)
+        page.get_by_role("button", name="All photos", exact=True).click()
+        page.get_by_role("link", name="Empty camera").click()
+        page.get_by_role("button", name="Return to Needs review").click()
+        pw.expect(page.locator("#status")).to_contain_text("Returned")
+        assert read(empty)["needsReview"]
+
+        page.goto(first["reviewUrl"])
+        page.locator("#photo-people button").first.click()
+        pw.expect(page.locator("#matching-consent")).to_be_checked()
+        page.locator("#matching-consent").uncheck()
+        page.get_by_role("button", name="Save tag", exact=True).click()
+        pw.expect(page.locator("#status")).to_contain_text("Tag only")
+        updated = read(first)
+        assert set(updated["confirmedNames"]) == {"Fixture One", "Fixture Three"}
+        assert not next(
+            p for p in updated["identityChoices"] if p["name"] == "Fixture One"
+        )["matchingConsent"]
+        with store.connection() as db:
+            assert db.execute("SELECT count(*) FROM ring_refs").fetchone()[0] == 0
+            assert (
+                db.execute("SELECT count(*) FROM person_body_samples").fetchone()[0]
+                == 0
+            )
+            assert (
+                db.execute("SELECT count(*) FROM matching_consent_events").fetchone()[0]
+                == 2
+            )
+        assert (
+            invoke("analyze_photo", {"snapshotId": second["snapshotId"]})["people"][0][
+                "modelMatch"
+            ]
+            is None
+        )
         browser.close()

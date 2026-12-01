@@ -71,7 +71,15 @@ During rollback, a page already open can hold a cursor from the previous pairing
 
 In Needs review choose **Review people**, select one numbered person, or draw a missing person. **Adjust person box** changes the selected region. Enter a name or select an existing identity and use **Save tag**. The receipt shows Face and body, Face only, Body only, or Tag only. The same operation is available through `label_person`. The owner must resolve ambiguous people or duplicate names. Each save acts only on that observation.
 
-On the trusted home host, record the participant’s opt-in and the owner’s delegated authorization once for the intended modalities. Run inside the MCP container with its installed policy. Supply its stable ID with `--identity` when names coincide. Only the trusted home operator can set this permission; the label API cannot enable a person or modality.
+In the private pilot, use the **MCP client (agent)** for the current photo. Ask it to open the review app for the rest. `knownfaces_app` returns the home URL and `review_photo` returns the exact photo URL. The agent passes the owner's name and selected observation to `label_person`. If two people fit the description, display the numbered preview and ask which person the owner means.
+
+For a new consent record, pass `matchingConsent: true` only when the owner reports that the person agreed to face and body matching. Send a stable `requestId` and the current image and observation revisions. Omit the consent field on ordinary saves. Use `matchingConsent: false` for explicit withdrawal. The same save accepts a body `box` and an optional `faceBox` measured in the orientation-corrected original. A face region alone does not demonstrate that a usable face exists. The result reports the confirmed label, sample types and reasons, with the exact review link.
+
+The browser opens in **Needs review**. Use **All photos** for every accessible photo or **Tagged** for photos with confirmed names. Name searches use confirmed names. Date uses the browser's local calendar day. Camera searches use the supplied camera ID. **Review people** and **Next photo** follow the current filtered list. From an individual deep link, Next photo opens the next older accessible photo. Marking a photo bad, empty or reviewed sets it aside. **Return to Needs review** restores it without changing retention.
+
+**Save tag** records one selected person. The consent checkbox reads the same participant record as MCP. Granting or withdrawing consent on a tag requires both existing label and enrollment permissions. Unchecking a recorded agreement and saving removes that identity's review references and preserves its manual tags. Legacy single-modality agreements are shown as partial. A save that leaves the checkbox untouched preserves that agreement.
+
+On the trusted home host, record the participant’s opt-in and the owner’s delegated authorization once for the intended modalities. Run inside the MCP container with its installed policy. Supply its stable ID with `--identity` when names coincide. The trusted operator can still set either modality independently for existing installations.
 
 ```sh
 docker exec -it knownfaces-home-mcp-1 python -m knownfaces.manage matching-consent --name "Example participant" --enable face body --subject-opted-in --owner-approved

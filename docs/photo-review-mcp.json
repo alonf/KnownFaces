@@ -196,6 +196,21 @@
         "default": null,
         "title": "Box"
       },
+      "faceBox": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Facebox"
+      },
       "faceId": {
         "anyOf": [
           {
@@ -209,9 +224,34 @@
         "default": null,
         "title": "Faceid"
       },
+      "identityId": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Identityid"
+      },
       "imageRevision": {
         "title": "Imagerevision",
         "type": "string"
+      },
+      "matchingConsent": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Matchingconsent"
       },
       "ownerApproved": {
         "title": "Ownerapproved",
@@ -262,19 +302,6 @@
         "format": "uuid",
         "title": "Snapshotid",
         "type": "string"
-      },
-      "identityId": {
-        "anyOf": [
-          {
-            "format": "uuid",
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "default": null,
-        "title": "Identityid"
       }
     },
     "required": [
