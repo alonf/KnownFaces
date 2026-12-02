@@ -143,6 +143,7 @@ Both interfaces SHALL use the same authorized observation edits and owner-record
 #### Scenario: Continue reviewing a filtered gallery
 - **WHEN** the owner opens a thumbnail or selects Review people in a filtered collection
 - **THEN** Next photo SHALL open the next older accessible photo matching that collection and its name, camera and date filters, including across page boundaries
+- **AND** each click SHALL check at most three pages and offer to continue from the next unread page if more remain without a match
 - **AND** the Untagged collection SHALL include photos with zero confirmed names except those marked bad
 - **AND** opening the editor SHALL select the single visible observation or the sole owner-tagged observation in a group, without writing an edit
 

@@ -607,6 +607,86 @@ def test_sparse_gallery_filter_limits_each_scan(flow):
 
 
 @pytest.mark.parametrize("flow", ["internet"], indirect=True)
+@pytest.mark.parametrize(
+    "older_match", [True, False], ids=["sparse-match", "exhausted"]
+)
+def test_next_photo_bounds_each_search(flow, monkeypatch, older_match):
+    from datetime import UTC, datetime, timedelta
+
+    pw = pytest.importorskip("playwright.sync_api")
+    invoke, _, _, policyfile = flow
+    now = datetime.now(UTC)
+    photos = []
+    for index in range(6):
+        camera = "Wanted" if index == 0 or (index == 5 and older_match) else "Other"
+        photos.append(
+            invoke(
+                "submit_photo",
+                upload(str(index), camera)
+                | {
+                    "capturedAt": (now - timedelta(minutes=index)).isoformat(),
+                    "recognize": False,
+                },
+            )
+        )
+
+    # Exercise genuine cursors and filtering with a small synthetic gallery.
+    recent = photo_store.PhotoStore.recent
+
+    def small_pages(store, actor, section, cursor=None, *, uuid_paths=False):
+        return recent(
+            store,
+            actor,
+            section,
+            cursor,
+            limit=1 if section == "recent" else 12,
+            uuid_paths=uuid_paths,
+        )
+
+    monkeypatch.setattr(photo_store.PhotoStore, "recent", small_pages)
+
+    with pw.sync_playwright() as w:
+        browser = w.chromium.launch(
+            channel=os.getenv(
+                "KF_TEST_BROWSER", "msedge" if os.name == "nt" else "chrome"
+            )
+        )
+        page = browser.new_page()
+        route_browser(page, invoke, RemotePolicy.load(policyfile))
+        page.goto(photos[0]["appUrl"])
+        page.locator("#review-filters [name=camera]").fill("Wanted")
+        page.get_by_role("button", name="Filter", exact=True).click()
+        cards = page.locator(".review-card")
+        pw.expect(cards).to_have_count(2 if older_match else 1)
+        cards.first.click()
+        pw.expect(page).to_have_url(photos[0]["reviewUrl"])
+        requests = []
+        page.on(
+            "request",
+            lambda req: (
+                requests.append(req.url) if "/pages/recent/" in req.url else None
+            ),
+        )
+        page.get_by_role("button", name="Next photo", exact=True).click()
+        resume = page.get_by_role("button", name="Search older photos", exact=True)
+        pw.expect(resume).to_be_enabled()
+        pw.expect(page).to_have_url(photos[0]["reviewUrl"])
+        assert len(requests) == 3
+
+        resume.click()
+        if older_match:
+            pw.expect(page).to_have_url(photos[-1]["reviewUrl"])
+        else:
+            pw.expect(page.locator("#status")).to_contain_text(
+                "last photo in this view"
+            )
+            pw.expect(page).to_have_url(photos[0]["reviewUrl"])
+            pw.expect(page.locator("#next-photo")).to_be_disabled()
+        assert len(requests) == len(set(requests)) == 5
+        browser.close()
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
 def test_filtered_next_across_pages_and_untagged_membership(flow):
     from datetime import UTC, datetime, timedelta
     from uuid import uuid4

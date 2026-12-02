@@ -563,6 +563,7 @@ function showPhoto(review, previewUrl, saveLabel) {
 function photoHref(local, sid) {
   return (local ? "/?snapshot=" : "/photos/") + encodeURIComponent(sid);
 }
+const reviewPagesPerClick = 3;
 function matchesReview(item, section, filter) {
   const names = item.confirmedNames || [];
   if (section === "needs-review" && !item.needsReview) return false;
@@ -611,7 +612,11 @@ function nextFromPhoto(review, local, getOptions) {
   button.onclick = run(async () => {
     button.disabled = true;
     try {
-      while (cursor) {
+      for (
+        let pagesRead = 0;
+        cursor && pagesRead < reviewPagesPerClick;
+        pagesRead++
+      ) {
         const res = await fetch(
           "/v1/photo-review/pages/recent/" + cursor,
           await getOptions(),
@@ -628,9 +633,16 @@ function nextFromPhoto(review, local, getOptions) {
           return visitReviewPage(photoHref(local, next.snapshotId), view);
         cursor = page.next;
       }
-      message("You have reached the last photo in this view.");
+      if (cursor) {
+        button.textContent = "Search older photos";
+        message(
+          "No match on these pages. Select Search older photos to continue.",
+        );
+      } else {
+        message("You have reached the last photo in this view.");
+      }
     } finally {
-      button.disabled = false;
+      button.disabled = !cursor;
     }
   });
 }
@@ -777,7 +789,7 @@ async function showReviewHome(fetchOptions, local) {
       } while (
         filtered &&
         cursor &&
-        pagesRead < 3 &&
+        pagesRead < reviewPagesPerClick &&
         grid.childElementCount - before < 12
       );
       el("review-empty").textContent = grid.children.length

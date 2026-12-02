@@ -79,6 +79,8 @@ The browser opens in **Needs review**. **Tagged** shows photos with at least one
 
 Open a thumbnail or choose **Review people**. **Next photo** finds the next older photo in the same collection matching the active filters, even after a refresh. A photo link opened independently starts with all accessible photos. The editor selects the only observation automatically. In a group it selects the sole owner-tagged observation if there is one. Opening a photo saves no edits.
 
+Each **Next photo** click checks up to three pages. If more pages remain and none of the checked photos match, choose **Search older photos** to continue from the next unread page. The editor stays on the current photo until a match is found or the search reaches the end.
+
 Use **Mark reviewed** for a synthetic test photo you have finished checking. It leaves Needs review and stays in Untagged if it has no confirmed name. Use **Mark as bad** for an unusable image. **Return to Needs review** restores a photo without changing retention.
 
 In chat, “skip this photo” or “restore that photo” applies to the whole saved snapshot. The MCP client resolves the exact photo, asks for clarification if “skip” might refer to one person, and reads its `imageRevision` and `queueRevision` with `review_photo`. On an explicit owner instruction it calls `set_photo_review_disposition` with `bad` or `restore` and a fresh UUID `requestId`. Retry the same decision with the same arguments. A stale revision requires a fresh review. The existing label grant authorizes this change. The receipt includes the current queue state and exact review link. Tags, matching settings and access through All photos are preserved.
