@@ -213,6 +213,7 @@ def validate(
     explicit,
     *,
     browser_label=False,
+    verify_browser_enrollment=False,
 ):
     api = state["api"]["app"] or {}
     client = state["chatgpt"]["app"] or {}
@@ -295,19 +296,30 @@ def validate(
         entry = state[role]
         target = {PHOTO} if role == "photo-review" else requested
         allowed = {PHOTO} if role == "photo-review" else WORKFLOW
+        allowed_grants = (
+            allowed | {"knownfaces.label"} if role == "photo-review" else allowed
+        )
+        if verify_browser_enrollment and role == "photo-review":
+            allowed_grants = allowed_grants | {"knownfaces.enroll"}
         before = granted(
             entry,
             state["api"]["sp"],
             owner,
-            (allowed | {"knownfaces.label"} if role == "photo-review" else allowed)
-            if explicit
-            else {"knownfaces.read"},
+            allowed_grants if explicit else {"knownfaces.read"},
         )
         # The editable screen uses incremental delegated consent. The browser
         # registration continues to declare only its original viewing permission.
         grant_target = target
         if role == "photo-review" and (browser_label or "knownfaces.label" in before):
             grant_target = target | {"knownfaces.label"}
+        if verify_browser_enrollment:
+            if role == "photo-review":
+                grant_target = {PHOTO, "knownfaces.label", "knownfaces.enroll"}
+            if (
+                before != grant_target
+                or declared(entry["app"], api_id, allowed) != target
+            ):
+                raise SystemExit("Owner-only browser or connector permissions changed")
         diff[role] = {
             "registration": "existing" if entry["app"] else "create",
             "principal": "existing" if entry["sp"] else "create",
@@ -416,8 +428,22 @@ def main():
         help="Include owner-only browser labeling consent",
     )
     cli.add_argument("--home-policy", type=Path)
+    cli.add_argument(
+        "--verify-browser-enrollment",
+        action="store_true",
+        help="Verify an existing owner-only enrollment grant without applying changes",
+    )
     cli.add_argument("--without-read", action="store_true")
     args = cli.parse_args()
+    if args.verify_browser_enrollment and (
+        not args.require_browser_signin
+        or args.apply
+        or args.without_read
+        or set(args.workflow_scopes or []) != {"intake", "recognize", "label"}
+    ):
+        cli.error(
+            "Browser enrollment verification requires a read-only production sign-in check with the existing connector scopes"
+        )
     if args.require_browser_signin and (not args.production_review or args.apply):
         cli.error("Browser sign-in preflight requires a read-only production review")
     explicit = args.workflow_scopes is not None
@@ -496,6 +522,7 @@ def main():
         installed,
         explicit,
         browser_label=args.browser_label,
+        verify_browser_enrollment=args.verify_browser_enrollment,
     )
 
     def local_policy():

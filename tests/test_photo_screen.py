@@ -238,7 +238,7 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
                 page.locator("#photo-people button").first.click()
                 page.get_by_role("button", name="Save tag", exact=True).click()
                 playwright.expect(page.locator("#status")).to_contain_text("Tag only")
-                page.get_by_role("link", name="All photos", exact=False).click()
+                page.get_by_role("link", name="Back to photo list").click()
                 page.get_by_role("button", name="All photos", exact=True).click()
                 page.get_by_role("button", name="Load more photos").click()
                 playwright.expect(
@@ -260,7 +260,12 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
                 page.locator(".review-card").first.click()
             page.wait_for_url(saved["reviewUrl"])
             page.locator("#photo-preview[src^=blob]").evaluate("img=>img.decode()")
-            page.locator("#photo-people button").first.click()
+            playwright.expect(
+                page.locator("#photo-people button").first
+            ).to_have_attribute("aria-pressed", "true")
+            playwright.expect(page.locator("[name=ownerLabel]")).to_have_value(
+                "דמות בדיקה"
+            )
             playwright.expect(page.locator("#wrong-match")).to_be_hidden()
             page.locator("#photo-people button").nth(1).click()
             assert page.locator("#photo-actions").is_visible()
@@ -598,4 +603,209 @@ def test_sparse_gallery_filter_limits_each_scan(flow):
             "No photos match this view."
         )
         assert calls == [0, 0, 1, 2, 3, 4]
+        browser.close()
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+@pytest.mark.parametrize(
+    "older_match", [True, False], ids=["sparse-match", "exhausted"]
+)
+def test_next_photo_bounds_each_search(flow, monkeypatch, older_match):
+    from datetime import UTC, datetime, timedelta
+
+    pw = pytest.importorskip("playwright.sync_api")
+    invoke, _, _, policyfile = flow
+    now = datetime.now(UTC)
+    photos = []
+    for index in range(6):
+        camera = "Wanted" if index == 0 or (index == 5 and older_match) else "Other"
+        photos.append(
+            invoke(
+                "submit_photo",
+                upload(str(index), camera)
+                | {
+                    "capturedAt": (now - timedelta(minutes=index)).isoformat(),
+                    "recognize": False,
+                },
+            )
+        )
+
+    # Exercise genuine cursors and filtering with a small synthetic gallery.
+    recent = photo_store.PhotoStore.recent
+
+    def small_pages(store, actor, section, cursor=None, *, uuid_paths=False):
+        return recent(
+            store,
+            actor,
+            section,
+            cursor,
+            limit=1 if section == "recent" else 12,
+            uuid_paths=uuid_paths,
+        )
+
+    monkeypatch.setattr(photo_store.PhotoStore, "recent", small_pages)
+
+    with pw.sync_playwright() as w:
+        browser = w.chromium.launch(
+            channel=os.getenv(
+                "KF_TEST_BROWSER", "msedge" if os.name == "nt" else "chrome"
+            )
+        )
+        page = browser.new_page()
+        route_browser(page, invoke, RemotePolicy.load(policyfile))
+        page.goto(photos[0]["appUrl"])
+        page.locator("#review-filters [name=camera]").fill("Wanted")
+        page.get_by_role("button", name="Filter", exact=True).click()
+        cards = page.locator(".review-card")
+        pw.expect(cards).to_have_count(2 if older_match else 1)
+        cards.first.click()
+        pw.expect(page).to_have_url(photos[0]["reviewUrl"])
+        requests = []
+        page.on(
+            "request",
+            lambda req: (
+                requests.append(req.url) if "/pages/recent/" in req.url else None
+            ),
+        )
+        page.get_by_role("button", name="Next photo", exact=True).click()
+        resume = page.get_by_role("button", name="Search older photos", exact=True)
+        pw.expect(resume).to_be_enabled()
+        pw.expect(page).to_have_url(photos[0]["reviewUrl"])
+        assert len(requests) == 3
+
+        resume.click()
+        if older_match:
+            pw.expect(page).to_have_url(photos[-1]["reviewUrl"])
+        else:
+            pw.expect(page.locator("#status")).to_contain_text(
+                "last photo in this view"
+            )
+            pw.expect(page).to_have_url(photos[0]["reviewUrl"])
+            pw.expect(page.locator("#next-photo")).to_be_disabled()
+        assert len(requests) == len(set(requests)) == 5
+        browser.close()
+
+
+@pytest.mark.parametrize("flow", ["internet"], indirect=True)
+def test_filtered_next_across_pages_and_untagged_membership(flow):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    pw = pytest.importorskip("playwright.sync_api")
+    invoke, _, _, policyfile = flow
+    day = (datetime.now(UTC) - timedelta(days=1)).replace(hour=12)
+
+    def submit(minute, camera="Fixture entrance", image="face"):
+        return invoke(
+            "submit_photo",
+            upload(image, camera)
+            | {
+                "eventId": str(minute),
+                "capturedAt": (day - timedelta(minutes=minute)).isoformat(),
+                "recognize": image != "empty",
+            },
+        )
+
+    first = submit(0, image="two")
+    tagged = submit(1)
+    invoke(
+        "label_person",
+        dict(
+            snapshotId=tagged["snapshotId"],
+            imageRevision=tagged["imageRevision"],
+            personObservationId=tagged["people"][0]["personObservationId"],
+            revision=0,
+            ownerApproved=True,
+            ownerLabel="Fixture",
+        ),
+    )
+    bad = submit(2)
+    invoke(
+        "set_photo_review_disposition",
+        dict(
+            snapshotId=bad["snapshotId"],
+            imageRevision=bad["imageRevision"],
+            queueRevision=0,
+            disposition="bad",
+            requestId=str(uuid4()),
+        ),
+    )
+    for minute in range(3, 15):
+        submit(minute, "Other camera", "empty")
+    last = submit(15)
+    reviewed = submit(16)
+    policy = RemotePolicy.load(policyfile)
+    token = invoke.token(
+        "knownfaces.photo.view knownfaces.label",
+        azp=str(policy.photo_review.browser_client_id),
+    )
+    assert (
+        invoke.http.post(
+            "/v1/photo-review/" + reviewed["snapshotId"] + "/correct",
+            headers={"Authorization": "Bearer " + token},
+            json=dict(
+                disposition="reviewed",
+                imageRevision=reviewed["imageRevision"],
+                revision=0,
+                requestId=str(uuid4()),
+            ),
+        ).status_code
+        == 200
+    )
+
+    with pw.sync_playwright() as w:
+        browser = w.chromium.launch(
+            channel=os.getenv(
+                "KF_TEST_BROWSER", "msedge" if os.name == "nt" else "chrome"
+            )
+        )
+        page = browser.new_page(timezone_id="UTC")
+        route_browser(page, invoke, policy)
+        page.goto(first["appUrl"])
+        camera = page.locator("#review-filters [name=camera]")
+        camera.fill("Entrance")
+        page.locator("#review-filters [name=day]").fill(day.date().isoformat())
+        page.get_by_role("button", name="Filter", exact=True).click()
+        cards = page.locator(".review-card")
+        pw.expect(cards).to_have_count(2)
+        cards.first.click()
+        pw.expect(page).to_have_url(first["reviewUrl"])
+        pw.expect(
+            page.locator('#photo-people button[aria-pressed="true"]')
+        ).to_have_count(0)
+        next_photo = page.get_by_role("button", name="Next photo")
+        next_photo.click()
+        pw.expect(page).to_have_url(last["reviewUrl"])
+        pw.expect(
+            page.locator('#photo-people button[aria-pressed="true"]')
+        ).to_have_count(1)
+        next_photo.click()
+        pw.expect(page.locator("#status")).to_contain_text("last photo in this view")
+
+        back = page.locator(".review-back")
+        for modifier in ("metaKey", "ctrlKey"):
+            assert not back.evaluate(
+                """(link, modifier) => {
+                const click = new MouseEvent("click", {cancelable: true, [modifier]: true});
+                link.onclick(click);
+                return click.defaultPrevented;
+            }""",
+                modifier,
+            )
+        back.click()
+        pw.expect(camera).to_have_value("Entrance")
+        page.get_by_role("button", name="Untagged", exact=True).click()
+        pw.expect(cards).to_have_count(3)
+        assert [a.get_attribute("href").split("/")[-1] for a in cards.all()] == [
+            photo["snapshotId"] for photo in (first, last, reviewed)
+        ]
+        page.get_by_role("button", name="Review people").first.click()
+        page.wait_for_url(first["reviewUrl"])
+        page.reload()
+        next_photo.click()
+        pw.expect(page).to_have_url(last["reviewUrl"])
+        next_photo.click()
+        pw.expect(page).to_have_url(reviewed["reviewUrl"])
+        next_photo.click()
+        pw.expect(page.locator("#status")).to_contain_text("last photo in this view")
         browser.close()

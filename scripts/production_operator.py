@@ -98,12 +98,15 @@ def graph_args(cfg, private):
     ]
 
 
-def snapshot(private):
+def snapshot(private, enrollment_policy_sha=None):
     policy = guest("sudo -n cat /etc/knownfaces/policy.json")
     (private / "policy.json").write_bytes(policy)
     data = json.loads(policy)
-    if data.get("manage_enabled") or "enroll" in (data.get("photo_review") or {}).get(
-        "permissions", []
+    policy_sha = hashlib.sha256(policy).hexdigest()
+    enrollment = "enroll" in (data.get("photo_review") or {}).get("permissions", [])
+    if data.get("manage_enabled") or (
+        (enrollment or enrollment_policy_sha is not None)
+        and (not enrollment or enrollment_policy_sha != policy_sha)
     ):
         raise SystemExit(
             "Review existing management or enrollment access before rollout"
@@ -145,7 +148,7 @@ def snapshot(private):
     guest("curl -fsS --max-time 5 http://127.0.0.1:8093/health")
     return {
         "commit": sha,
-        "policy_sha": hashlib.sha256(policy).hexdigest(),
+        "policy_sha": policy_sha,
         "volume_sha": digest(volume),
     }
 
@@ -309,7 +312,7 @@ def verify_publisher_grant(cfg):
     )
 
 
-def check_production_policy(path, cfg):
+def check_production_policy(path, cfg, *, browser_enrollment=False):
     from knownfaces.remote_policy import RemotePolicy
 
     policy = RemotePolicy.load(path)
@@ -325,7 +328,10 @@ def check_production_policy(path, cfg):
         or policy.manage_enabled
         or not policy.read_enabled
         or not policy.recognize_enabled
-        or set(photo.permissions) != {"intake", "label"}
+        or set(photo.permissions)
+        != (
+            {"intake", "label", "enroll"} if browser_enrollment else {"intake", "label"}
+        )
     ):
         raise SystemExit(
             "Installed production policy does not match the reviewed permissions"
@@ -353,9 +359,17 @@ def check_browser_ready():
     )
 
 
-def verify_routine(home, private, cfg, release):
+def verify_routine(home, private, cfg, release, cpath):
     check_policy_mounts(private / "policy.json")
-    check_production_policy(private / "policy.json", cfg)
+    enrollment = cfg.get("ownerEnrollmentPolicySha256") is not None
+    check_production_policy(private / "policy.json", cfg, browser_enrollment=enrollment)
+    if enrollment:
+        module(
+            "configure_entra",
+            *graph_args(cpath, private),
+            "--require-browser-signin",
+            "--verify-browser-enrollment",
+        )
     cmd(["git", "merge-base", "--is-ancestor", home["commit"], release])
 
 
@@ -415,9 +429,12 @@ def private_steps(bundle, seal, cpath, cfg, private, env, recover_from=None):
     )
     # A receipt is issued only after each local stage completes successfully.
     stage = "backup"
+    pin = (
+        cfg.get("ownerEnrollmentPolicySha256") if bundle["mode"] == "routine" else None
+    )
     try:
         verify_publisher_grant(cfg)
-        home = snapshot(private)
+        home = snapshot(private, pin)
         if bundle["mode"] == "migration":
             if home["commit"] != MIGRATION_BASE:
                 raise SystemExit(
@@ -434,7 +451,7 @@ def private_steps(bundle, seal, cpath, cfg, private, env, recover_from=None):
                     "Access diff differs. Review graph-before.json privately before a new release."
                 )
         else:
-            verify_routine(home, private, cfg, release)
+            verify_routine(home, private, cfg, release, cpath)
         fresh = evidence("production-blocked")
         if (
             fresh["binding"] != bundle["blocked"]["site_revision_binding"]
@@ -467,7 +484,7 @@ def private_steps(bundle, seal, cpath, cfg, private, env, recover_from=None):
         wait_steps(repo, bundle, ["Publish reviewed gateway"])
         check_approval(bundle, seal, env, github_api)
         blocked_site(cfg)
-        if snapshot(private) != home:
+        if snapshot(private, pin) != home:
             raise SystemExit("Home changed since backup")
         if bundle["mode"] == "migration":
             if graph_preview(graph) != plan:
@@ -496,12 +513,12 @@ def private_steps(bundle, seal, cpath, cfg, private, env, recover_from=None):
         else:
             if home["commit"] != release:
                 install_home(release)
-            after = snapshot(private)
+            after = snapshot(private, pin)
             if after != dict(home, commit=release):
                 raise SystemExit(
                     "Routine update changed the policy, gallery volume or installed revision"
                 )
-            verify_routine(after, private, cfg, release)
+            verify_routine(after, private, cfg, release, cpath)
         check_browser_ready()
         blocked_site(cfg)
         fresh = evidence("production")
