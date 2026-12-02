@@ -15,7 +15,7 @@ def uid(n):
 
 
 @pytest.fixture
-def graph_cli(tmp_path, monkeypatch):
+def directory_cli(tmp_path, monkeypatch):
     c = dict(
         subscription=uid(1),
         resourceGroup="test-group",
@@ -114,7 +114,62 @@ def graph_cli(tmp_path, monkeypatch):
             "label",
         ],
     )
-    return browser, grants, principals, methods
+    return apps, grants, principals, methods
+
+
+@pytest.fixture
+def graph_cli(directory_cli):
+    apps, grants, principals, methods = directory_cli
+    return apps[2], grants, principals, methods
+
+
+@pytest.mark.parametrize(
+    "case", ["valid", "no-owner-enroll", "connector-enroll", "tenant", "apply"]
+)
+def test_verify_existing_browser_enrollment(directory_cli, case):
+    apps, grants, principals, methods = directory_cli
+    api, chat, browser = apps
+    connector = entra.WORKFLOW - {"knownfaces.enroll"}
+    chat["requiredResourceAccess"] = entra.resource_access(api["appId"], connector)
+    browser["requiredResourceAccess"] = entra.resource_access(
+        api["appId"], [entra.PHOTO]
+    )
+    common = dict(
+        consentType="Principal", principalId=uid(2), resourceId=principals[0]["id"]
+    )
+    grants.extend(
+        [
+            dict(
+                common, clientId=principals[1]["id"], scope=" ".join(sorted(connector))
+            ),
+            dict(
+                common,
+                clientId=principals[2]["id"],
+                scope=entra.PHOTO + " knownfaces.label knownfaces.enroll",
+            ),
+            dict(
+                common,
+                clientId=principals[2]["id"],
+                resourceId=principals[3]["id"],
+                scope="openid profile",
+            ),
+        ]
+    )
+    sys.argv.extend(["--require-browser-signin", "--verify-browser-enrollment"])
+    if case == "valid":
+        entra.main()
+    else:
+        if case == "apply":
+            sys.argv.append("--apply")
+        if case == "no-owner-enroll":
+            grants[1]["scope"] = entra.PHOTO + " knownfaces.label"
+        if case == "connector-enroll":
+            grants[0]["scope"] += " knownfaces.enroll"
+        if case == "tenant":
+            grants[1]["consentType"] = "AllPrincipals"
+        with pytest.raises(SystemExit):
+            entra.main()
+    assert set(methods) == (set() if case == "apply" else {"GET"})
 
 
 @pytest.mark.parametrize(

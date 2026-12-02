@@ -782,7 +782,17 @@ def test_filtered_next_across_pages_and_untagged_membership(flow):
         next_photo.click()
         pw.expect(page.locator("#status")).to_contain_text("last photo in this view")
 
-        page.locator(".review-back").click()
+        back = page.locator(".review-back")
+        for modifier in ("metaKey", "ctrlKey"):
+            assert not back.evaluate(
+                """(link, modifier) => {
+                const click = new MouseEvent("click", {cancelable: true, [modifier]: true});
+                link.onclick(click);
+                return click.defaultPrevented;
+            }""",
+                modifier,
+            )
+        back.click()
         pw.expect(camera).to_have_value("Entrance")
         page.get_by_role("button", name="Untagged", exact=True).click()
         pw.expect(cards).to_have_count(3)

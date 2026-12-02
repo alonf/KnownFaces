@@ -600,12 +600,19 @@ function visitReviewPage(href, view) {
   history.pushState({ reviewView: view }, "", href);
   location.reload();
 }
+function reviewLinkClick(open) {
+  return (event) => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    open();
+  };
+}
 function nextFromPhoto(review, local, getOptions) {
   const view = history.state?.reviewView;
   const back = document.querySelector(".review-back");
   if (view) {
     back.textContent = "← Back to photo list";
-    back.onclick = run(() => visitReviewPage("/photos", view));
+    back.onclick = reviewLinkClick(() => visitReviewPage("/photos", view));
   }
   const button = el("next-photo");
   let cursor = review.nextPhotosCursor;
@@ -761,17 +768,7 @@ async function showReviewHome(fetchOptions, local) {
               select.type = "button";
               const open = () => visitReviewPage(a.href, { section, filter });
               select.onclick = run(open);
-              a.onclick = (event) => {
-                if (
-                  event.ctrlKey ||
-                  event.metaKey ||
-                  event.shiftKey ||
-                  event.altKey
-                )
-                  return;
-                event.preventDefault();
-                open();
-              };
+              a.onclick = reviewLinkClick(open);
               card.append(a, select);
               grid.append(card);
               const image = await fetch(

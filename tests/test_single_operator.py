@@ -11,6 +11,19 @@ from scripts.release_identity_gate import check
 from scripts.verify_gallery_restore import verify_restore
 
 
+@pytest.mark.parametrize("pin", [None, "0" * 64])
+def test_enrollment_policy_requires_approved_bytes(tmp_path, monkeypatch, pin):
+    from scripts import production_operator as op
+
+    def read_policy(command):
+        assert command == "sudo -n cat /etc/knownfaces/policy.json"
+        return b'{"photo_review":{"permissions":["intake","label","enroll"]}}'
+
+    monkeypatch.setattr(op, "guest", read_policy)
+    with pytest.raises(SystemExit, match="enrollment"):
+        op.snapshot(tmp_path, pin)
+
+
 @pytest.mark.parametrize("person", [1, 2])
 def test_gallery_restore_checks_a_disposable_copy(tmp_path, person):
     backup = tmp_path / "gallery.db"
