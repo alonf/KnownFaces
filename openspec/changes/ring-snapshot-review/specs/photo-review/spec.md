@@ -140,6 +140,12 @@ Both interfaces SHALL use the same authorized observation edits and owner-record
 - **WHEN** the owner marks a photo empty or bad, or returns it to the queue
 - **THEN** its queue membership changes without deleting the photo, edits or original capture
 
+#### Scenario: Continue reviewing a filtered gallery
+- **WHEN** the owner opens a thumbnail or selects Review people in a filtered collection
+- **THEN** Next photo SHALL open the next older accessible photo matching that collection and its name, camera and date filters, including across page boundaries
+- **AND** the Untagged collection SHALL include photos with zero confirmed names except those marked bad
+- **AND** opening the editor SHALL select the single visible observation or the sole owner-tagged observation in a group, without writing an edit
+
 #### Scenario: Skip and restore the exact photo in chat
 - **WHEN** the owner explicitly asks to skip a particular whole photo or restore it through MCP
 - **THEN** the service SHALL use the web queue operation with the label grant, snapshot ID, image and queue revisions, and a stable request ID

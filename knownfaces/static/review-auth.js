@@ -63,7 +63,6 @@ async function openRemotePhoto() {
         };
       },
       false,
-      openSaved,
     );
     return;
   }

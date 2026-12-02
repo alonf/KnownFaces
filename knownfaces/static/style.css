@@ -412,6 +412,7 @@ body:not(.remote-review):not(.local-review) .review-back {
 }
 #review-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin: 22px 0;
 }

@@ -324,6 +324,13 @@ function showPhoto(review, previewUrl, saveLabel) {
       return row;
     }),
   );
+  const tagged = items.filter((item) => item.ownerLabel);
+  const initial =
+    items.length === 1 ? items[0] : tagged.length === 1 ? tagged[0] : null;
+  if (initial)
+    el("photo-people")
+      .children[items.indexOf(initial)].querySelector("button")
+      .click();
   const hidden = el("dismissed-targets");
   hidden.replaceChildren();
   async function correct(action, id, revision, extra = {}) {
@@ -556,19 +563,78 @@ function showPhoto(review, previewUrl, saveLabel) {
 function photoHref(local, sid) {
   return (local ? "/?snapshot=" : "/photos/") + encodeURIComponent(sid);
 }
+function matchesReview(item, section, filter) {
+  const names = item.confirmedNames || [];
+  if (section === "needs-review" && !item.needsReview) return false;
+  if (section === "tagged" && !names.length) return false;
+  if (section === "untagged" && (names.length || item.disposition === "bad"))
+    return false;
+  if (
+    filter.person &&
+    !names.some((n) =>
+      n.toLocaleLowerCase().includes(filter.person.toLocaleLowerCase()),
+    )
+  )
+    return false;
+  if (
+    filter.camera &&
+    !item.cameraId
+      .toLocaleLowerCase()
+      .includes(filter.camera.toLocaleLowerCase())
+  )
+    return false;
+  if (!filter.day) return true;
+  const captured = new Date(item.capturedAt);
+  return (
+    filter.day ===
+    [
+      captured.getFullYear(),
+      String(captured.getMonth() + 1).padStart(2, "0"),
+      String(captured.getDate()).padStart(2, "0"),
+    ].join("-")
+  );
+}
+function visitReviewPage(href, view) {
+  // Keep the collection with this history entry. The shareable photo URL stays canonical.
+  history.pushState({ reviewView: view }, "", href);
+  location.reload();
+}
 function nextFromPhoto(review, local, getOptions) {
-  el("next-photo").onclick = run(async () => {
-    const res = await fetch(
-      "/v1/photo-review/pages/recent/" + review.nextPhotosCursor,
-      await getOptions(),
-    );
-    if (!res.ok) throw Error("Could not load the next photo.");
-    const next = (await res.json()).items[0];
-    if (next) location.assign(photoHref(local, next.snapshotId));
-    else message("You have reached the last photo.");
+  const view = history.state?.reviewView;
+  const back = document.querySelector(".review-back");
+  if (view) {
+    back.textContent = "← Back to photo list";
+    back.onclick = run(() => visitReviewPage("/photos", view));
+  }
+  const button = el("next-photo");
+  let cursor = review.nextPhotosCursor;
+  button.onclick = run(async () => {
+    button.disabled = true;
+    try {
+      while (cursor) {
+        const res = await fetch(
+          "/v1/photo-review/pages/recent/" + cursor,
+          await getOptions(),
+        );
+        if (!res.ok)
+          throw Error(
+            "Could not load the next photo. Reload this photo to try again.",
+          );
+        const page = await res.json();
+        const next = page.items.find(
+          (item) => !view || matchesReview(item, view.section, view.filter),
+        );
+        if (next)
+          return visitReviewPage(photoHref(local, next.snapshotId), view);
+        cursor = page.next;
+      }
+      message("You have reached the last photo in this view.");
+    } finally {
+      button.disabled = false;
+    }
   });
 }
-async function showReviewHome(fetchOptions, local, openSaved) {
+async function showReviewHome(fetchOptions, local) {
   document.title = "Photo review · KnownFaces";
   el("directory").hidden = false;
   el("review-home").hidden = false;
@@ -576,45 +642,12 @@ async function showReviewHome(fetchOptions, local, openSaved) {
     cursor,
     reloadRequired = false,
     loading = false;
-  const urls = [],
-    listed = [];
+  const urls = [];
   const filters = el("review-filters");
-  let filter = {},
+  let filter = history.state?.reviewView?.filter || {},
     pendingFilter = null;
-  function matches(item) {
-    const names = item.confirmedNames || [];
-    const captured = new Date(item.capturedAt);
-    const day = [
-      captured.getFullYear(),
-      String(captured.getMonth() + 1).padStart(2, "0"),
-      String(captured.getDate()).padStart(2, "0"),
-    ].join("-");
-    return (
-      (section !== "tagged" || names.length) &&
-      (!filter.person ||
-        names.some((n) => n.toLocaleLowerCase().includes(filter.person))) &&
-      (!filter.camera ||
-        item.cameraId.toLocaleLowerCase().includes(filter.camera)) &&
-      (!filter.day || filter.day === day)
-    );
-  }
-  async function openItem(index) {
-    await openSaved(listed[index]);
-    el("review-home").hidden = true;
-    el("photo-title").focus();
-    el("next-photo").onclick = run(async () => {
-      if (index + 1 >= listed.length && cursor) await page(section, true);
-      if (index + 1 < listed.length) await openItem(index + 1);
-      else
-        message(
-          reloadRequired
-            ? "Reload the gallery to continue."
-            : cursor
-              ? "More pages remain. Select Next photo to continue searching."
-              : "You have reached the last photo in this view.",
-        );
-    });
-  }
+  for (const name of ["person", "camera", "day"])
+    filters.elements[name].value = filter[name] || "";
   window.addEventListener(
     "pagehide",
     () => {
@@ -639,7 +672,7 @@ async function showReviewHome(fetchOptions, local, openSaved) {
         cursor = null;
         reloadRequired = false;
         el("review-empty").textContent = "";
-        listed.length = 0;
+        history.replaceState({ reviewView: { section, filter } }, "");
         grid.replaceChildren();
         urls.splice(0).forEach((u) => URL.revokeObjectURL(u));
       }
@@ -648,14 +681,18 @@ async function showReviewHome(fetchOptions, local, openSaved) {
         b.setAttribute("aria-pressed", String(b.dataset.section === section));
       });
       const filtered =
-        section === "tagged" || filter.day || filter.person || filter.camera;
-      const before = listed.length;
+        section === "tagged" ||
+        section === "untagged" ||
+        filter.day ||
+        filter.person ||
+        filter.camera;
+      const before = grid.childElementCount;
       let pagesRead = 0;
       do {
         const options = await fetchOptions();
         const res = await fetch(
           "/v1/photo-review/pages/" +
-            (section === "tagged" ? "recent" : section) +
+            (section === "needs-review" ? section : "recent") +
             (cursor ? "/" + cursor : ""),
           options,
         );
@@ -674,65 +711,74 @@ async function showReviewHome(fetchOptions, local, openSaved) {
         const collection = await res.json();
         cursor = collection.next;
         await Promise.all(
-          collection.items.filter(matches).map(async (item) => {
-            const index = listed.push(item.snapshotId) - 1;
-            const a = document.createElement("a"),
-              img = new Image();
-            a.className = "review-card";
-            a.href = local
-              ? "/?snapshot=" + encodeURIComponent(item.snapshotId)
-              : "/photos/" + encodeURIComponent(item.snapshotId);
-            img.alt = "";
-            a.append(
-              img,
-              text("strong", item.cameraId || "Saved photo"),
-              text(
-                "small",
-                date(item.capturedAt) +
-                  " · " +
-                  (item.needsReview
-                    ? "Needs review"
-                    : resultNames[item.status]),
-              ),
-            );
-            if (item.confirmedNames?.length)
-              a.append(text("small", item.confirmedNames.join(" · ")));
-            if (["bad", "empty", "reviewed"].includes(item.disposition))
+          collection.items
+            .filter((item) => matchesReview(item, section, filter))
+            .map(async (item) => {
+              const a = document.createElement("a"),
+                img = new Image();
+              a.className = "review-card";
+              a.href = photoHref(local, item.snapshotId);
+              img.alt = "";
               a.append(
+                img,
+                text("strong", item.cameraId || "Saved photo"),
                 text(
                   "small",
-                  {
-                    bad: "Marked bad",
-                    empty: "Marked empty",
-                    reviewed: "Reviewed",
-                  }[item.disposition],
+                  date(item.capturedAt) +
+                    " · " +
+                    (item.needsReview
+                      ? "Needs review"
+                      : resultNames[item.status]),
                 ),
               );
-            if (openSaved) {
+              if (item.confirmedNames?.length)
+                a.append(text("small", item.confirmedNames.join(" · ")));
+              if (["bad", "empty", "reviewed"].includes(item.disposition))
+                a.append(
+                  text(
+                    "small",
+                    {
+                      bad: "Marked bad",
+                      empty: "Marked empty",
+                      reviewed: "Reviewed",
+                    }[item.disposition],
+                  ),
+                );
               const card = document.createElement("article");
               const select = text("button", "Review people");
               select.type = "button";
-              select.onclick = run(() => openItem(index));
+              const open = () => visitReviewPage(a.href, { section, filter });
+              select.onclick = run(open);
+              a.onclick = (event) => {
+                if (
+                  event.ctrlKey ||
+                  event.metaKey ||
+                  event.shiftKey ||
+                  event.altKey
+                )
+                  return;
+                event.preventDefault();
+                open();
+              };
               card.append(a, select);
               grid.append(card);
-            } else grid.append(a);
-            const image = await fetch(
-              "/v1/photo-review/" + item.snapshotId + "/preview",
-              options,
-            );
-            if (image.ok) {
-              const u = URL.createObjectURL(await image.blob());
-              urls.push(u);
-              img.src = u;
-            }
-          }),
+              const image = await fetch(
+                "/v1/photo-review/" + item.snapshotId + "/preview",
+                options,
+              );
+              if (image.ok) {
+                const u = URL.createObjectURL(await image.blob());
+                urls.push(u);
+                img.src = u;
+              }
+            }),
         );
         pagesRead++;
       } while (
         filtered &&
         cursor &&
         pagesRead < 3 &&
-        listed.length - before < 12
+        grid.childElementCount - before < 12
       );
       el("review-empty").textContent = grid.children.length
         ? ""
@@ -770,16 +816,13 @@ async function showReviewHome(fetchOptions, local, openSaved) {
   filters.onsubmit = run(() =>
     applyFilter(
       Object.fromEntries(
-        [...new FormData(filters)].map(([k, v]) => [
-          k,
-          v.trim().toLocaleLowerCase(),
-        ]),
+        [...new FormData(filters)].map(([k, v]) => [k, v.trim()]),
       ),
     ),
   );
   filters.onreset = () => run(() => applyFilter({}))();
   el("review-more").onclick = run(() => page(section, Boolean(cursor)));
-  await page("needs-review");
+  await page(history.state?.reviewView?.section || "needs-review");
 }
 async function openLocalSaved(snapshot) {
   const url = "/v1/photo-review/" + encodeURIComponent(snapshot);
@@ -809,7 +852,6 @@ async function list(more = false) {
     return showReviewHome(
       async () => ({ cache: "no-store", credentials: "same-origin" }),
       true,
-      openLocalSaved,
     );
   }
   const snapshot = new URLSearchParams(location.search).get("snapshot");
