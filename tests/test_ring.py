@@ -607,6 +607,16 @@ def test_ambiguous_face_and_detector_failure(flow, monkeypatch):
     monkeypatch.setattr(photo_store, "body_boxes", unavailable)
     result = invoke("submit_photo", upload("back"))
     assert result["status"] == "failed" and result["reviewUrl"]
+    assert result["analysis"] == {"state": "failed", "reason": "processing_error"}
+    assert invoke("submit_photo", upload("back")) == result
+    with flow[2].connection() as sql:
+        assert (
+            sql.execute(
+                "SELECT attempts FROM photo_analysis_jobs WHERE snapshot=?",
+                (result["snapshotId"],),
+            ).fetchone()[0]
+            == 3
+        )
 
 
 @pytest.mark.parametrize("flow", ["internet"], indirect=True)
