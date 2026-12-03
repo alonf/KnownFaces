@@ -171,7 +171,13 @@ def build_remote(policy, store, verifier):
     @asynccontextmanager
     async def lifespan(app):
         async with transport.router.lifespan_context(transport):
-            yield
+            if policy.photo_review:
+                photos.worker.start()
+            try:
+                yield
+            finally:
+                if policy.photo_review:
+                    photos.worker.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 

@@ -5,8 +5,6 @@ import asyncio
 
 def recognition_fields(result, visible):
     status = result["status"]
-    if visible and status == "no_person_detected" and not result.get("dismissed"):
-        status = "no_usable_face"
     return {
         "status": status,
         "description": {
@@ -16,8 +14,9 @@ def recognition_fields(result, visible):
             "no_match": "Unknown",
             "no_usable_face": "No usable face",
             "no_person_detected": "No person detected",
-            "pending": "Recognition unavailable",
-            "failed": "Recognition unavailable",
+            "pending": "Waiting for analysis",
+            "not_run": "Recognition not run",
+            "failed": "Analysis failed",
         }[status],
         "people": result.get("people", []),
         "unlinkedFaces": [
@@ -26,9 +25,13 @@ def recognition_fields(result, visible):
     }
 
 
-async def prepare(*, saved, analyze, claim, budget, visible):
+async def prepare(*, saved, analyze, claim, budget, visible, reason=None):
     result = {"status": "pending"}
-    if budget > 0:
+    if reason:
+        result = {"status": "not_run"}
+    elif saved.get("analysis", {}).get("state") in ("complete", "failed"):
+        result = saved
+    elif budget > 0:
         try:
             async with asyncio.timeout(budget):
                 result = await analyze()

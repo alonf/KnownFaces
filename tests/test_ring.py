@@ -348,7 +348,7 @@ def test_notifications_and_withdrawal(flow):
         invoke("prepare_photo_alert", args | {"snapshotId": missed["snapshotId"]})[
             "status"
         ]
-        == "no_usable_face"
+        == "no_person_detected"
     )
     late = invoke("submit_photo", upload("wait") | {"recognize": False})
     late_args = args | {
@@ -607,6 +607,16 @@ def test_ambiguous_face_and_detector_failure(flow, monkeypatch):
     monkeypatch.setattr(photo_store, "body_boxes", unavailable)
     result = invoke("submit_photo", upload("back"))
     assert result["status"] == "failed" and result["reviewUrl"]
+    assert result["analysis"] == {"state": "failed", "reason": "processing_error"}
+    assert invoke("submit_photo", upload("back")) == result
+    with flow[2].connection() as sql:
+        assert (
+            sql.execute(
+                "SELECT attempts FROM photo_analysis_jobs WHERE snapshot=?",
+                (result["snapshotId"],),
+            ).fetchone()[0]
+            == 3
+        )
 
 
 @pytest.mark.parametrize("flow", ["internet"], indirect=True)
@@ -2388,3 +2398,116 @@ def test_geometry_undo_after_consent_withdrawal(flow):
     with store.connection() as db:
         assert not db.execute("SELECT 1 FROM ring_refs").fetchone()
         assert not db.execute("SELECT 1 FROM person_body_samples").fetchone()
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_alert_timeout_releases_photo_and_job_finishes_once(flow, monkeypatch, expired):
+    from threading import Event
+    from time import monotonic, sleep
+
+    invoke, _, db, _ = flow
+    started, release = Event(), Event()
+    original = Vision.inspect
+    calls = []
+
+    def slow(self, data):
+        calls.append(1)
+        started.set()
+        assert release.wait(8)
+        return original(self, data)
+
+    monkeypatch.setattr(Vision, "inspect", slow)
+    receipt = invoke("submit_photo", upload("face") | {"recognize": False})
+    sid = receipt["snapshotId"]
+    assert receipt["analysis"]["state"] == "not_run"
+    now = datetime.now(UTC)
+    args = dict(
+        snapshotId=sid,
+        personVisible=True,
+        eventReceivedAt=now.isoformat(),
+        photoAvailableAt=(now - timedelta(seconds=30 if expired else 9.4)).isoformat(),
+    )
+    try:
+        before = monotonic()
+        alert = invoke("prepare_photo_alert", args)
+        assert monotonic() - before < 3
+        assert alert["action"] == "send_once" and alert["status"] == "pending"
+        assert alert["useOriginalPhoto"] and alert["reviewUrl"] == receipt["reviewUrl"]
+        assert started.wait(2)
+        assert (
+            invoke("review_photo", {"snapshotId": sid})["analysis"]["state"]
+            == "analyzing"
+        )
+        assert invoke("prepare_photo_alert", args) == {"action": "already_handled"}
+    finally:
+        release.set()
+    until = monotonic() + 4
+    while monotonic() < until:
+        record = invoke("review_photo", {"snapshotId": sid})
+        if record["analysis"]["state"] == "complete":
+            break
+        sleep(0.15)
+    assert record["status"] == "no_match" and record["reviewUrl"] == alert["reviewUrl"]
+    assert (
+        invoke(
+            "photo_alert_delivery",
+            dict(cameraId="cam", eventId="face", delivered=False),
+        )
+        == alert
+    )
+    assert calls == [1]
+    with db.connection() as sql:
+        assert sql.execute("SELECT count(*) FROM ring_alerts").fetchone()[0] == 1
+
+
+def test_interrupted_worker_recovers_only_requested_jobs(flow, tmp_path, monkeypatch):
+    from knownfaces.photo_jobs import AnalysisWorker
+    from knownfaces.photo_store import PhotoStore, owner_id
+
+    _, _, _, path = flow
+    policy = RemotePolicy.load(path)
+    owner = owner_id(policy)
+    isolated = tmp_path / "isolated.db"
+
+    def open_store():
+        return PhotoStore(isolated, Vision(), policy)
+
+    first = open_store()
+    idle = first.save(owner, "cam", "save-only", photo("black"), CAPTURE)
+    job = first.save(owner, "cam", "requested", photo("black"), CAPTURE, recognize=True)
+
+    def crash(*args, **kwargs):
+        raise SystemExit()
+
+    monkeypatch.setattr(first, "analyze", crash)
+    with pytest.raises(SystemExit):
+        AnalysisWorker(first).step()
+    second = open_store()
+    assert second.read(owner, job["snapshotId"])["analysis"]["state"] == "analyzing"
+    worker = AnalysisWorker(second)
+    assert worker.step() and not worker.step()
+    record = second.read(owner, job["snapshotId"])
+    assert (
+        record["status"] == "no_person_detected"
+        and record["analysis"]["state"] == "complete"
+    )
+    assert second.read(owner, idle["snapshotId"])["analysis"]["state"] == "not_run"
+
+
+def test_alert_without_recognition_grant_never_queues(flow):
+    invoke, _, db, _ = flow
+    saved = invoke("submit_photo", upload("back") | {"recognize": False})
+    args = dict(
+        snapshotId=saved["snapshotId"],
+        personVisible=True,
+        eventReceivedAt=CAPTURE,
+        photoAvailableAt=CAPTURE,
+    )
+    result = invoke("prepare_photo_alert", args, "knownfaces.intake")
+    assert result["status"] == "not_run" and result["people"] == []
+    record = invoke("review_photo", {"snapshotId": saved["snapshotId"]})
+    assert record["analysis"] == {"state": "not_run", "reason": "unauthorized"}
+    with db.connection() as sql:
+        assert (
+            sql.execute("SELECT attempts FROM photo_analysis_jobs").fetchone()[0] == 0
+        )

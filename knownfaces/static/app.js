@@ -74,6 +74,13 @@ const resultNames = {
   pending: "Recognition pending",
   failed: "Recognition unavailable",
 };
+function analysisTitle(photo) {
+  const job = photo.analysis;
+  if (job?.state === "not_run") {
+    return {disabled: "Recognition disabled", unauthorized: "Recognition permission required"}[job.reason] || "Saved · analysis not requested";
+  }
+  return {waiting: "Waiting for analysis", analyzing: "Analyzing", failed: "Analysis failed"}[job?.state] || resultNames[photo.status];
+}
 function reviewWritePath(selection) {
   if (selection.referenceAction) return "/reference";
   return selection.action || selection.disposition ? "/correct" : "/label";
@@ -92,9 +99,8 @@ function showPhoto(review, previewUrl, saveLabel) {
     { bad: "Marked bad", empty: "Marked empty", reviewed: "Marked reviewed" }[
       review.disposition
     ],
-    items.length > 1 && review.needsReview
-      ? "Needs review"
-      : resultNames[review.status],
+    analysisTitle(review),
+    items.length > 1 && review.needsReview ? "Needs review" : "",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -745,9 +751,7 @@ async function showReviewHome(fetchOptions, local) {
                   "small",
                   date(item.capturedAt) +
                     " · " +
-                    (item.needsReview
-                      ? "Needs review"
-                      : resultNames[item.status]),
+                    analysisTitle(item),
                 ),
               );
               if (item.confirmedNames?.length)

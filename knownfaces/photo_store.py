@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw, ImageOps
 
 from .store import Conflict, Missing, Store, label, one, timestamp, uid
 from .vision import Face
-from . import body_matching
+from . import body_matching, photo_jobs
 from .photo_alert import recognition_fields
 
 MAX_PHOTO = 4 * 1024 * 1024
@@ -470,7 +470,11 @@ def view(photo, review, db):
         n for n, _ in edits.values()
     ):
         needs_review = True
+    analysis = photo_jobs.progress(db, photo)
+    if analysis["state"] == "failed":
+        status = "failed"
     return dict(
+        analysis=analysis,
         snapshotId=photo["id"],
         imageRevision=revision_of(photo),
         cameraId=photo["camera"],
@@ -582,7 +586,7 @@ class PhotoStore(Store):
                 photo = authorize_row(db, self.policy, actor, decision["snapshotId"])
                 if (photo["camera"], photo["event"]) != (camera, event):
                     raise ValueError("Snapshot does not belong to this event")
-                if decision["status"] not in ("failed", "pending"):
+                if decision["status"] not in ("failed", "pending", "not_run"):
                     # Finalize the first notification and capture its supporting samples
                     # in one transaction. Never promote a timeout or a denied comparison.
                     record = view(photo, self.policy.photo_review, db)
@@ -719,7 +723,7 @@ class PhotoStore(Store):
         super().__init__(path, vision)
         self.policy = policy
         with self.connection() as db:
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA + photo_jobs.SCHEMA)
         with self.connection(write=True) as db:
             db.execute(
                 "INSERT OR IGNORE INTO photo_cursor_key VALUES(1, ?)",
@@ -845,6 +849,7 @@ class PhotoStore(Store):
                             "cameraId",
                             "capturedAt",
                             "status",
+                            "analysis",
                             "needsReview",
                             "confirmedNames",
                             "disposition",
@@ -863,7 +868,9 @@ class PhotoStore(Store):
             (json.dumps([str(v) for v in self.policy.subjects.values()]),),
         )
 
-    def save(self, actor, camera, event, data, captured):
+    def save(
+        self, actor, camera, event, data, captured, *, recognize=False, reason=None
+    ):
         review = self.policy.photo_review
         location = actor
         if (
@@ -917,7 +924,16 @@ class PhotoStore(Store):
                         key,
                     ),
                 )
-            return view(authorize_row(db, self.policy, actor, sid), review, db)
+            row = authorize_row(db, self.policy, actor, sid)
+            if recognize:
+                photo_jobs.request(db, row, reason)
+            return view(row, review, db)
+
+    def request_analysis(self, actor, sid, reason=None, *, reanalyze=False):
+        with self.connection(write=True) as db:
+            row = authorize_row(db, self.policy, actor, sid)
+            photo_jobs.request(db, row, reason, reanalyze=reanalyze)
+            return view(row, self.policy.photo_review, db)
 
     def read(
         self, actor, sid, preview=False, candidates=(), image_revision=None, clean=False
@@ -943,7 +959,7 @@ class PhotoStore(Store):
                 marked(row, () if clean else targets, candidates) if preview else result
             )
 
-    def analyze(self, actor, sid):
+    def analyze(self, actor, sid, *, job=False):
         # Serialize inference and gallery cache usage. Recheck authorization and expiry
         # inside the committing transaction; labels can change while inference runs.
         with self.lock, self.connection() as db:
@@ -957,6 +973,14 @@ class PhotoStore(Store):
                     _, faces = self.vision.inspect(encoded.getvalue())
                     bodies = body_boxes(image)
                     people = [observation(b, "body") for b in bodies]
+                    if job:
+                        photo_jobs.trace(
+                            "detected",
+                            sid,
+                            row["event"],
+                            faces=len(faces),
+                            bodies=len(bodies),
+                        )
                     detected = []
                     bindings = [
                         [i for i, b in enumerate(bodies) if contains(b, f.box)]
@@ -985,6 +1009,8 @@ class PhotoStore(Store):
                             continue
                         person["faceId"] = fid
                 except Exception:
+                    if job:
+                        raise
                     with self.connection(write=True) as write:
                         authorize_row(write, self.policy, actor, sid)
                         write.execute(
@@ -992,39 +1018,28 @@ class PhotoStore(Store):
                             (sid,),
                         )
                     return self.read(actor, sid)
-            with self.connection(write=True) as write:
-                current = authorize_row(write, self.policy, actor, sid)
-                if initial and current["status"] in ("pending", "failed"):
-                    manual = json.loads(current["observations"])
-                    existing = list(
-                        write.execute(
-                            "SELECT id,box FROM ring_faces WHERE snapshot=?", (sid,)
-                        )
-                    )
-                    overlaps = {
-                        fid: [
-                            r["id"]
-                            for r in existing
-                            if body_matching.overlaps(json.loads(r["box"]), face.box)
-                            > 0.65
+            # Compute image features outside the gallery write transaction. A slow
+            # body model must not hold up the alert claim or a concurrent owner edit.
+            additions = []
+            if initial:
+                existing = list(
+                    db.execute("SELECT id,box FROM ring_faces WHERE snapshot=?", (sid,))
+                )
+                for fid, face in detected:
+                    if any(
+                        body_matching.overlaps(json.loads(r["box"]), face.box) > 0.65
+                        for r in existing
+                    ):
+                        people = [
+                            p
+                            for p in people
+                            if p.get("faceId") != fid or p["source"] != "face"
                         ]
-                        for fid, face in detected
-                    }
-                    for fid, face in detected:
-                        related = overlaps[fid]
-                        if related:
-                            people = [
-                                p
-                                for p in people
-                                if p.get("faceId") != fid or p["source"] != "face"
-                            ]
-                            for p in people:
-                                if p.get("faceId") == fid:
-                                    # Keep the owner-selected observation and its face link.
-                                    p["faceId"] = None
-                            continue
-                        write.execute(
-                            "INSERT INTO ring_faces VALUES(?,?,?,?,?,?)",
+                        for p in people:
+                            if p.get("faceId") == fid:
+                                p["faceId"] = None
+                    else:
+                        additions.append(
                             (
                                 fid,
                                 sid,
@@ -1032,13 +1047,41 @@ class PhotoStore(Store):
                                 face.score,
                                 face.vector.astype(np.float32).tobytes(),
                                 face.crop,
-                            ),
+                            )
                         )
-                    people = reconcile_manual(
-                        manual, people, {fid: face.box for fid, face in detected}
-                    )
-                else:
-                    people = json.loads(current["observations"])
+                people = reconcile_manual(
+                    json.loads(row["observations"]),
+                    people,
+                    {fid: face.box for fid, face in detected},
+                )
+            else:
+                people = json.loads(row["observations"])
+            gallery_query = """SELECT p.person,i.full_name,s.vector,s.snapshot,s.target FROM person_body_samples s
+                JOIN matching_participants p ON p.person=s.person JOIN people i ON i.id=p.person
+                WHERE p.owner=? AND p.body=1 AND s.digest<>? AND s.model=?"""
+            gallery_args = (actor, row["digest"], body_matching.VERSION)
+            had_body_gallery = (
+                db.execute(gallery_query + " LIMIT 1", gallery_args).fetchone()
+                is not None
+            )
+            features = {}
+            if had_body_gallery:
+                oriented = raster(row["original"])
+                for item in people:
+                    if item.get("source") != "face":
+                        features[item["personObservationId"]], _ = self.body_vector(
+                            row, item, people, oriented
+                        )
+            with self.connection(write=True) as write:
+                current = authorize_row(write, self.policy, actor, sid)
+                if (
+                    current["observations"] != row["observations"]
+                    or current["status"] != row["status"]
+                ):
+                    raise Conflict("Observations changed during analysis")
+                write.executemany(
+                    "INSERT INTO ring_faces VALUES(?,?,?,?,?,?)", additions
+                )
                 targets = {p["faceId"]: p for p in people if p["faceId"]}
                 ids = [
                     r[0]
@@ -1086,19 +1129,13 @@ class PhotoStore(Store):
                             modelMatch=result["modelMatch"],
                         )
                     results.append(result)
-                body_gallery = list(
-                    write.execute(
-                        """SELECT p.person,i.full_name,s.vector,s.snapshot,s.target FROM person_body_samples s
-                    JOIN matching_participants p ON p.person=s.person JOIN people i ON i.id=p.person
-                    WHERE p.owner=? AND p.body=1 AND s.digest<>? AND s.model=?""",
-                        (actor, current["digest"], body_matching.VERSION),
-                    )
-                )
+                body_gallery = list(write.execute(gallery_query, gallery_args))
+                if body_gallery and not had_body_gallery:
+                    raise Conflict("Matching library changed during analysis")
                 write.execute(
                     "DELETE FROM body_match_evidence WHERE snapshot=?", (sid,)
                 )
                 support = {}
-                oriented = raster(current["original"]) if body_gallery else None
                 for item in people:
                     previous_body = (item.get("modelMatch") or {}).get(
                         "modality"
@@ -1111,7 +1148,7 @@ class PhotoStore(Store):
                             else "no_usable_face",
                         )
                     if body_gallery and item.get("source") != "face":
-                        vec, _ = self.body_vector(current, item, people, oriented)
+                        vec = features[item["personObservationId"]]
                         scored = (
                             body_matching.candidate(vec, body_gallery)
                             if vec is not None
@@ -1196,6 +1233,19 @@ class PhotoStore(Store):
                     "UPDATE ring_photos SET status=?,observations=?,face_results=? WHERE id=?",
                     (status, json.dumps(people), json.dumps(results), sid),
                 )
+                if job:
+                    photo_jobs.trace(
+                        "compared",
+                        sid,
+                        current["event"],
+                        usableFaces=len(vectors),
+                        bodyReferences=len(body_gallery),
+                        usableBodies=sum(v is not None for v in features.values()),
+                    )
+                    write.execute(
+                        "UPDATE photo_analysis_jobs SET state='complete',reason=NULL WHERE snapshot=?",
+                        (sid,),
+                    )
                 return self.finish(write, actor, sid)
 
     @staticmethod

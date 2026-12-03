@@ -13,6 +13,7 @@ from mcp.server.mcpserver import Context
 from pydantic import StrictBool, StrictInt
 from starlette.concurrency import run_in_threadpool
 
+from . import photo_jobs
 from .photo_alert import prepare
 from .photo_store import PhotoStore, MAX_BASE64
 
@@ -24,9 +25,9 @@ with photo_alert_delivery. Retry an uncertain send only with an idempotent notif
 Use your durable delivery key for the source event, including on a network error or timeout. Send urgent alarms through
 your normal urgent path immediately, even if KnownFaces is offline. Never use recognition to operate a gate or an alarm.
 Report model matches as suggestions, lookup failures as unavailable, and timeouts as pending. If the submitted photo shows
-a person but the detector found none, say no usable face. Late results are available on request in the review app.
+a person but the detector found none, say the detector missed the person. Late results are available on request in the review app.
 For an explicit request to skip a whole photo as bad or restore it, use set_photo_review_disposition on the exact snapshot. If the photo or the meaning of "skip" is ambiguous, clarify before changing anything.
-For identification, send only the exact event JPEG if useful. Report each effective identity by its name, no_match as Unknown, no_usable_face as No usable face, and failed or pending as Recognition unavailable. Include unlinked faces once. Use correct_photo_observation for a wrong candidate, a non-person detection, or undo. Name a replacement only when the owner supplied it. Labels are owner assertions. Before a label or correction, resolve the exact snapshot and selection. If ambiguous,
+For identification, send only the exact event JPEG if useful. Report each effective identity by its name, no_match as Unknown, no_usable_face as No usable face, pending as Waiting for analysis, not_run as Recognition not run, and failed as Analysis failed. Include unlinked faces once. Use correct_photo_observation for a wrong candidate, a non-person detection, or undo. Name a replacement only when the owner supplied it. Labels are owner assertions. Before a label or correction, resolve the exact snapshot and selection. If ambiguous,
 display preview_photo and ask which numbered person. For a missed detection use a box in the original oriented
 pixel coordinates, scaling from the displayed image. On label_person relay the owner-supplied name. Only pass matchingConsent when the owner explicitly records or withdraws agreement to both face and body matching. Omit it otherwise. Never infer consent. Report possible_body only as Possible match: [name] · body in the owner’s private review; it is not a confirmed sighting."""
 
@@ -49,6 +50,17 @@ SCOPES = {
 def register(tool, base, policy):
     settings = policy.photo_review
     store = PhotoStore(base.path, base.vision, policy)
+
+    store.worker = photo_jobs.AnalysisWorker(store)
+
+    def denied_reason(ctx):
+        if not policy.recognize_enabled:
+            return "disabled"
+        if (
+            "knownfaces.recognize"
+            not in ctx.request_context.request.state.principal.scopes
+        ):
+            return "unauthorized"
 
     def actor(ctx):
         return ctx.request_context.request.state.principal.actor
@@ -78,20 +90,27 @@ def register(tool, base, policy):
             data = base64.b64decode(imageBase64, validate=True)
         except ValueError:
             raise ValueError("Expected base64 image bytes") from None
+        reason = denied_reason(ctx)
         existing = await run_in_threadpool(
-            store.save, owner, cameraId, eventId, data, capturedAt
+            store.save,
+            owner,
+            cameraId,
+            eventId,
+            data,
+            capturedAt,
+            recognize=recognize,
+            reason=reason,
         )
-        principal = ctx.request_context.request.state.principal
-        if (
-            recognize
-            and "knownfaces.recognize" in principal.scopes
-            and policy.recognize_enabled
-        ):
-            if existing["status"] == "pending":
-                return await run_in_threadpool(
-                    store.analyze, owner, existing["snapshotId"]
-                )
-            return existing
+        sid = existing["snapshotId"]
+        photo_jobs.trace(
+            "submitted",
+            sid,
+            eventId,
+            requested=recognize,
+            reason=reason if recognize else "save_only",
+        )
+        if recognize and not reason:
+            return await store.worker.result(owner, sid)
         keys = (
             "snapshotId",
             "cameraId",
@@ -104,12 +123,18 @@ def register(tool, base, policy):
             "reviewUrl",
             "networkRequirement",
         )
-        return dict(status="saved", **{key: existing[key] for key in keys})
+        return dict(
+            status="saved",
+            analysis=existing["analysis"],
+            **{key: existing[key] for key in keys},
+        )
 
     @tool("analyze_photo")
-    def analyze(ctx: Context, snapshotId: UUID) -> dict[str, Any]:
+    async def analyze(ctx: Context, snapshotId: UUID) -> dict[str, Any]:
         """Compare the saved photo to current consented references. Preserves observations and manual labels."""
-        return store.analyze(actor(ctx), str(snapshotId))
+        owner, sid = actor(ctx), str(snapshotId)
+        await asyncio.to_thread(store.request_analysis, owner, sid, reanalyze=True)
+        return await store.worker.result(owner, sid)
 
     @tool("prepare_photo_alert")
     async def alert(
@@ -139,27 +164,36 @@ def register(tool, base, policy):
                 raise ValueError("Supply a timezone")
             return max(0, (datetime.now(UTC) - then).total_seconds())
 
-        async def compare():
-            if (
-                not policy.recognize_enabled
-                or "knownfaces.recognize"
-                not in ctx.request_context.request.state.principal.scopes
-            ):
-                return {"status": "failed"}
-            if saved["status"] != "pending":
-                return saved
-            return await asyncio.to_thread(store.analyze, owner, str(snapshotId))
-
+        # Validate both timestamps before committing a recognition request.
+        photo_age, event_age = age(photoAvailableAt), age(eventReceivedAt)
+        reason = denied_reason(ctx)
+        saved = await asyncio.to_thread(
+            store.request_analysis, owner, str(snapshotId), reason
+        )
+        if not reason:
+            store.worker.wake.set()
+        budget = min(
+            settings.recognition_wait_seconds - age(photoAvailableAt),
+            settings.alert_deadline_seconds - age(eventReceivedAt),
+        )
+        photo_jobs.trace(
+            "prepare_alert",
+            str(snapshotId),
+            event,
+            photoAgeSeconds=round(photo_age, 3),
+            eventAgeSeconds=round(event_age, 3),
+            remainingSeconds=round(budget, 3),
+            reason=reason,
+            recognizeEnabled=policy.recognize_enabled,
+        )
         return await prepare(
             saved=saved,
-            analyze=compare,
+            analyze=lambda: store.worker.result(owner, str(snapshotId)),
+            reason=reason,
             claim=lambda decision: asyncio.to_thread(
                 store.claim_alert, owner, camera, event, decision, visible=personVisible
             ),
-            budget=min(
-                settings.recognition_wait_seconds - age(photoAvailableAt),
-                settings.alert_deadline_seconds - age(eventReceivedAt),
-            ),
+            budget=budget,
             visible=personVisible,
         )
 
