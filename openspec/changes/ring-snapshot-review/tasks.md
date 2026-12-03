@@ -23,3 +23,8 @@
 - [x] 4.2 Filter the gallery, restore hidden photos, and continue through the queue.
 - [x] 4.3 Exercise a synthetic ten-person day across both interfaces.
 - [x] 4.4 Expose the web Bad photo and Restore queue operation through MCP and test authorization, retry safety and both transitions in the gallery.
+
+## 5. Durable recognition
+- [x] 5.1 Persist requested work, recover interrupted analysis and return one alert at its deadline.
+- [x] 5.2 Surface job progress and test expired budgets, denied requests, missed detections and restart.
+- [ ] 5.3 Verify one new eligible event through the normal production client and its delivery record.

@@ -62,6 +62,7 @@ knownfaces/jobs.py
 knownfaces/manage.py
 knownfaces/models.py
 knownfaces/photo_alert.py
+knownfaces/photo_jobs.py
 knownfaces/photo_store.py
 knownfaces/photo_tools.py
 knownfaces/protocol.py

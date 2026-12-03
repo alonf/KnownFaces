@@ -163,3 +163,16 @@ Both interfaces SHALL use the same authorized observation edits and owner-record
 - **WHEN** the owner undoes a change to a selected person's face region
 - **THEN** the previous rectangle and face association are restored for that observation
 - **AND** undo preserves the current person-level consent and does not restore removed references
+
+### Requirement: Durable requested photo recognition
+The home service SHALL persist one job per authorized recognition request on a saved snapshot, independent of the notification time budget. The worker SHALL recover interrupted work, bound retries, and use current authorization, observations and consent at commit. A save-only upload SHALL NOT schedule work.
+
+#### Scenario: Deadline exhausted before alert preparation
+- **WHEN** an authorized client prepares an ordinary alert after the photo or event deadline
+- **THEN** it can send the saved original and link once while requested analysis continues
+- **AND** reading that same photo reports the completed outcome or a processing failure without another notification
+
+#### Scenario: Restart without processing historical photos
+- **WHEN** the home service restarts with interrupted and save-only photos
+- **THEN** only durable requested jobs resume within the attempt limit
+- **AND** a missed detection remains distinguishable from a completed no-match and a processing error
