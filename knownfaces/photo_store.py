@@ -1239,7 +1239,6 @@ class PhotoStore(Store):
                         sid,
                         current["event"],
                         usableFaces=len(vectors),
-                        faceReferences=len(self.ids),
                         bodyReferences=len(body_gallery),
                         usableBodies=sum(v is not None for v in features.values()),
                     )
