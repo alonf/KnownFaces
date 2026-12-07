@@ -21,6 +21,15 @@ class Face:
     vector: np.ndarray
     crop: bytes
 
+    @property
+    def usable(self) -> bool:
+        return bool(
+            min(self.box[2:]) >= 16
+            and self.crop
+            and np.isfinite(self.vector).all()
+            and np.linalg.norm(self.vector) > 0
+        )
+
 
 class Vision:
     def __init__(self):

@@ -961,31 +961,53 @@ class PhotoStore(Store):
     def prior_person_regions(self, db, photo):
         # Only look at earlier, accessible photos from this owner's exact camera
         # and image geometry. A past box proposes a search area, never a person.
+        review = self.policy.photo_review
+        earliest = datetime.fromisoformat(photo["captured"]) - timedelta(
+            days=review.retention_days
+        )
         rows = db.execute(
             "SELECT "
             + REVIEW_COLUMNS
-            + """ FROM ring_photos WHERE owner=? AND location=?
-            AND camera=? AND width=? AND height=? AND captured<? AND expires>?
-            ORDER BY captured DESC,id DESC LIMIT 12""",
+            + """ FROM ring_photos AS p WHERE owner=? AND location=?
+            AND camera=? AND width=? AND height=? AND captured>=? AND captured<? AND expires>?
+            AND EXISTS (
+                SELECT 1 FROM json_each(p.observations) AS o
+                WHERE json_extract(o.value,'$.source') IN ('manual','body')
+                AND (json_extract(o.value,'$.ownerLabel') IS NOT NULL OR EXISTS (
+                    SELECT 1 FROM photo_edits AS e WHERE e.snapshot=p.id
+                    AND e.target=json_extract(o.value,'$.personObservationId') AND e.name IS NOT NULL
+                ))
+            ) ORDER BY captured DESC,id DESC""",
             (
                 photo["owner"],
                 photo["owner"],
                 photo["camera"],
                 photo["width"],
                 photo["height"],
+                earliest.isoformat(timespec="microseconds"),
                 photo["captured"],
                 timestamp(),
             ),
         )
+        seen = set()
         for prior in rows:
-            if UUID(prior["id"]) in self.policy.photo_review.revoked_snapshots:
+            if UUID(prior["id"]) in review.revoked_snapshots:
                 continue
-            reviewed = view(prior, self.policy.photo_review, db)
+            # Replay corrections before a box can consume the hint budget.
+            reviewed = view(prior, review, db)
             if reviewed["disposition"] in ("bad", "empty"):
                 continue
             for person in reviewed["people"]:
-                if person["ownerLabel"] and person["source"] in ("body", "manual"):
+                box = tuple(person["box"])
+                if (
+                    person["ownerLabel"]
+                    and person["source"] in ("body", "manual")
+                    and box not in seen
+                ):
+                    seen.add(box)
                     yield person["box"]
+                    if len(seen) == 12:
+                        return
 
     def analyze(self, actor, sid, *, job=False):
         # Serialize inference and gallery cache usage. Recheck authorization and expiry
@@ -1035,12 +1057,7 @@ class PhotoStore(Store):
                     ]
                     for face, indices in zip(faces, bindings):
                         fid = None
-                        if (
-                            min(face.box[2:]) >= 16
-                            and np.isfinite(face.vector).all()
-                            and np.linalg.norm(face.vector) > 0
-                            and face.crop
-                        ):
+                        if face.usable:
                             fid = uid()
                             detected.append((fid, face))
                         if not indices:
@@ -1657,16 +1674,7 @@ class PhotoStore(Store):
             return None
         f = faces[0]
         fx, fy, fw, fh = f.box
-        if (
-            min(fw, fh) < 16
-            or fx < 0
-            or fy < 0
-            or fx + fw > w
-            or fy + fh > h
-            or not f.crop
-            or not np.isfinite(f.vector).all()
-            or not np.linalg.norm(f.vector)
-        ):
+        if not f.usable or fx < 0 or fy < 0 or fx + fw > w or fy + fh > h:
             return None
         box = [x + fx, y + fy, fw, fh]
         fid = uid()

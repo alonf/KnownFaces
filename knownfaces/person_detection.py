@@ -76,7 +76,7 @@ def regional_faces(image, regions, full_faces, inspect):
     windows = []
     for box in regions:
         x, y, w, h = box
-        if any(contains(box, face.box) for face in faces):
+        if any(contains(box, face.box) and face.usable for face in faces):
             continue
         px, py = max(8, w // 8), max(8, h // 8)
         left, top = max(0, x - px), max(0, y - py)
@@ -94,13 +94,30 @@ def regional_faces(image, regions, full_faces, inspect):
         for face in found:
             fx, fy, fw, fh = face.box
             projected = [left + fx, top + fy, fw, fh]
-            if contains(box, projected) and not any(
-                iou(f.box, projected) >= 0.4 for f in faces
-            ):
-                faces.append(replace(face, box=projected))
+            if contains(box, projected):
+                merge_region_face(faces, replace(face, box=projected))
         if len(windows) >= 4:
             break
     return faces
+
+
+def merge_region_face(faces, candidate):
+    duplicates = []
+    for index, prior in enumerate(faces):
+        # A tiny detection can sit inside its refined box with little IoU.
+        if iou(prior.box, candidate.box) >= 0.4 or (
+            prior.usable != candidate.usable
+            and contains(prior.box, candidate.box)
+            and contains(candidate.box, prior.box)
+        ):
+            if prior.usable or not candidate.usable:
+                return
+            duplicates.append(index)
+    if len(duplicates) == 1:
+        faces[duplicates[0]] = candidate
+    else:
+        # If multiple prior regions could be this face, preserve them for review.
+        faces.append(candidate)
 
 
 def contains(body, face):

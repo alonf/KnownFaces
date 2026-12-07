@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from PIL import Image
 
 from knownfaces.person_detection import anchors, decode, regional_faces
@@ -59,6 +60,31 @@ def test_marked_empty_regions_do_not_invent_matches_or_exceed_budget():
     assert len(calls) == 4
     assert regional_faces(frame.resize((640, 360)), boxes, [], inspect) == []
     assert len(calls) == 4
+
+
+@pytest.mark.parametrize(
+    "prior",
+    [
+        Face([416, 100, 15, 15], 0.99, np.ones(2), b"tiny"),
+        Face([412, 96, 24, 24], 0.99, np.zeros(2), b"zero"),
+        Face([412, 96, 24, 24], 0.99, np.array([np.nan, 1]), b"invalid"),
+        Face([412, 96, 24, 24], 0.99, np.ones(2), b""),
+    ],
+)
+def test_regional_retry_replaces_only_the_unusable_face(prior):
+    frame = Image.new("RGB", (1200, 800))
+    target = [400, 80, 120, 240]
+    neighbor = Face([580, 110, 22, 24], 0.96, np.ones(2), b"neighbor")
+    recovered = Face([26, 44, 28, 28], 0.90, np.ones(2), b"recovered")
+    result = regional_faces(
+        frame, [target], [prior, neighbor], lambda _: ("image/jpeg", [recovered])
+    )
+    assert [f.crop for f in result] == [b"recovered", b"neighbor"]
+    assert result[0].box == [411, 94, 28, 28]
+    assert result[1] is neighbor
+    assert regional_faces(frame, [target], [prior], lambda _: ("image/jpeg", [])) == [
+        prior
+    ]
 
 
 def test_face_inside_a_manual_person_keeps_the_target_only_when_unambiguous():

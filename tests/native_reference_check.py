@@ -137,6 +137,8 @@ def main():
             "Marked position",
             True,
         )
+        for event in range(12):
+            store.save(actor, "fixed-camera", f"unmarked-{event}", blank, timestamp())
         wide.paste(Image.open(BytesIO(other)).resize((76, 84)), (860, 400))
         out = BytesIO()
         wide.save(out, "JPEG", quality=92)
