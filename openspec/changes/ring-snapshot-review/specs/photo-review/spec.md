@@ -176,3 +176,11 @@ The home service SHALL persist one job per authorized recognition request on a s
 - **WHEN** the home service restarts with interrupted and save-only photos
 - **THEN** only durable requested jobs resume within the attempt limit
 - **AND** a missed detection remains distinguishable from a completed no-match and a processing error
+
+#### Scenario: Find people and small faces in the original still
+- **WHEN** an authorized analysis runs on a high-resolution still
+- **THEN** the home service detects people across the full image and can search up to four person regions for faces at a higher effective resolution
+- **AND** current manual and detected regions take precedence over earlier owner-confirmed regions from accessible photos with the same camera and image geometry
+- **AND** the search considers the 12 most recent distinct eligible marked boxes within the configured retention window. Intervening unmarked stills do not consume this budget.
+- **AND** an unusable full-frame face leaves the region eligible for a closer search. A usable crop detection can replace the corresponding unusable face in original-image coordinates.
+- **AND** an earlier box supplies only a search area. A new observation and any match require evidence in the current image and the existing recognition thresholds.

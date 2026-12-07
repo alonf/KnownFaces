@@ -2511,3 +2511,144 @@ def test_alert_without_recognition_grant_never_queues(flow):
         assert (
             sql.execute("SELECT attempts FROM photo_analysis_jobs").fetchone()[0] == 0
         )
+
+
+def test_prior_search_areas_are_scoped_and_follow_owner_corrections(flow):
+    from uuid import UUID
+    from knownfaces.photo_store import owner_id
+
+    _, _, service, _ = flow
+    store = photo_store.PhotoStore(service.path, service.vision, service.policy)
+    owner = owner_id(store.policy)
+    start = datetime.now(UTC) - timedelta(minutes=5)
+
+    def save(key, camera="camera", offset=0):
+        return store.save(
+            owner,
+            camera,
+            key,
+            photo((0, 0, 0)),
+            (start + timedelta(seconds=offset)).isoformat(),
+        )
+
+    def mark(saved):
+        record = store.change(
+            owner,
+            saved["snapshotId"],
+            saved["imageRevision"],
+            None,
+            [30, 20, 90, 170],
+            0,
+            "Example",
+            True,
+        )
+        return record["people"][0]
+
+    prior = save("earlier")
+    person = mark(prior)
+    # The marked box is still recent, even on a camera with a dozen newer stills.
+    for second in range(1, 13):
+        save(f"unmarked-{second}", offset=second)
+    current = save("current", offset=14)
+    mark(save("other camera", camera="another"))
+    mark(save("future", offset=20))
+
+    def areas():
+        with store.connection() as db:
+            row = db.execute(
+                "SELECT * FROM ring_photos WHERE id=?", (current["snapshotId"],)
+            ).fetchone()
+            return list(store.prior_person_regions(db, row))
+
+    assert areas() == [person["box"]]
+    base_policy = store.policy
+    store.policy = base_policy.model_copy(
+        update={
+            "photo_review": base_policy.photo_review.model_copy(
+                update={"revoked_snapshots": {UUID(prior["snapshotId"])}}
+            )
+        }
+    )
+    assert areas() == []
+    store.policy = base_policy
+    with store.connection(write=True) as db:
+        db.execute(
+            "INSERT INTO photo_queue_edits VALUES(?,?,?,?,?)",
+            (prior["snapshotId"], "fixture", 1, "bad", 1),
+        )
+    assert areas() == []
+
+
+def test_initial_analysis_links_one_recovered_face_to_the_detected_person(
+    flow, monkeypatch
+):
+    _, _, service, _ = flow
+    store = photo_store.PhotoStore(service.path, service.vision, service.policy)
+    actor = photo_store.owner_id(store.policy)
+    data = BytesIO()
+    Image.new("RGB", (1200, 800)).save(data, "JPEG")
+    saved = store.save(actor, "fixture", "tiny-face", data.getvalue(), CAPTURE)
+    monkeypatch.setattr(photo_store, "body_boxes", lambda _: [[400, 80, 120, 240]])
+    sizes = []
+
+    def inspect(data):
+        with Image.open(BytesIO(data)) as image:
+            sizes.append(image.size)
+        box = [416, 100, 15, 15] if sizes[-1] == (1200, 800) else [26, 44, 28, 28]
+        return "image/jpeg", [Face(box, 0.9, np.ones(128, np.float32), b"fixture")]
+
+    monkeypatch.setattr(store.vision, "inspect", inspect)
+    record = store.analyze(actor, saved["snapshotId"])
+    assert sizes == [(1200, 800), (150, 300)]
+    (person,) = record["people"]
+    (face,) = record["faces"]
+    assert face["box"] == [411, 94, 28, 28]
+    assert person["faceId"] == face["faceId"]
+    assert face["personObservationId"] == person["personObservationId"]
+
+
+def test_prior_search_limits_distinct_effective_boxes_and_capture_age(flow):
+    _, _, service, _ = flow
+    store = photo_store.PhotoStore(service.path, service.vision, service.policy)
+    actor = photo_store.owner_id(store.policy)
+    now = datetime.now(UTC)
+    still = photo((0, 0, 0))
+
+    def mark(event, at, x):
+        prior = store.save(actor, "fixed", event, still, at.isoformat())
+        store.change(
+            actor,
+            prior["snapshotId"],
+            prior["imageRevision"],
+            None,
+            [x, 20, 40, 100],
+            0,
+            "Example",
+            True,
+        )
+
+    current = store.save(actor, "fixed", "current", still, now.isoformat())
+
+    def positions():
+        with store.connection() as db:
+            row = db.execute(
+                "SELECT * FROM ring_photos WHERE id=?", (current["snapshotId"],)
+            ).fetchone()
+            return [box[0] for box in store.prior_person_regions(db, row)]
+
+    mark("old-mark", now - timedelta(days=2), 120)
+    assert positions() == [120]
+    # Shortening the configured retention bounds the search even for stored
+    # rows whose original expiration date has not yet passed.
+    store.policy = store.policy.model_copy(
+        update={
+            "photo_review": store.policy.photo_review.model_copy(
+                update={"retention_days": 1}
+            )
+        }
+    )
+    assert positions() == []
+    for age in range(1, 15):
+        mark(f"marked-{age}", now - timedelta(minutes=age), age)
+    mark("repeat-position", now - timedelta(seconds=5), 2)
+    assert positions() == [2, 1, *range(3, 13)]
