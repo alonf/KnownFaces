@@ -10,7 +10,7 @@ import sqlite3
 import json
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
-from itertools import groupby
+from itertools import chain, groupby
 from io import BytesIO
 
 import cv2
@@ -21,6 +21,7 @@ from .store import Conflict, Missing, Store, label, one, timestamp, uid
 from .vision import Face
 from . import body_matching, photo_jobs
 from .photo_alert import recognition_fields
+from .person_detection import body_boxes, contains, regional_faces
 
 MAX_PHOTO = 4 * 1024 * 1024
 MAX_BASE64 = 4 * ((MAX_PHOTO + 2) // 3)
@@ -180,29 +181,6 @@ def raster(data):
         return ImageOps.exif_transpose(im).convert("RGB")
 
 
-def body_boxes(image):
-    # Bundled OpenCV pedestrian detector; no body descriptors are persisted.
-    small = image.copy()
-    small.thumbnail((800, 800))
-    if small.width < 64 or small.height < 128:
-        return []
-    hog = cv2.HOGDescriptor()
-    hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
-    boxes, _ = hog.detectMultiScale(
-        np.asarray(small)[:, :, ::-1].copy(), winStride=(8, 8)
-    )
-    sx, sy = image.width / small.width, image.height / small.height
-    return [
-        [int(x * sx), int(y * sy), int(w * sx), int(h * sy)] for x, y, w, h in boxes
-    ]
-
-
-def contains(body, face):
-    x, y, w, h = body
-    fx, fy, fw, fh = face
-    return x <= fx + fw / 2 < x + w and y <= fy + fh / 2 < y + h
-
-
 def reconcile_manual(manual, detected, face_regions):
     """Keep the owner's original region and journal only for an unambiguous detection."""
     candidates = [[] for _ in manual]
@@ -211,6 +189,27 @@ def reconcile_manual(manual, detected, face_regions):
         x, y, w, h = item["box"]
         for j, region in enumerate(detected):
             dx, dy, dw, dh = region["box"]
+            # A face found inside a manually drawn body can be much smaller
+            # than that body. Keep ambiguous groups in the same two-sided check.
+            if (
+                region["source"] == "face"
+                and x <= dx
+                and y <= dy
+                and dx + dw <= x + w
+                and dy + dh <= y + h
+            ):
+                fid = region.get("faceId")
+                compatible = (
+                    fid is not None
+                    and item.get("faceId") in (None, fid)
+                    and (
+                        not item.get("faceBox")
+                        or contains(item["faceBox"], region["box"])
+                    )
+                )
+                candidates[i].append((j, compatible))
+                claimants[j] += 1
+                continue
             intersection = max(0, min(x + w, dx + dw) - max(x, dx)) * max(
                 0, min(y + h, dy + dh) - max(y, dy)
             )
@@ -959,6 +958,35 @@ class PhotoStore(Store):
                 marked(row, () if clean else targets, candidates) if preview else result
             )
 
+    def prior_person_regions(self, db, photo):
+        # Only look at earlier, accessible photos from this owner's exact camera
+        # and image geometry. A past box proposes a search area, never a person.
+        rows = db.execute(
+            "SELECT "
+            + REVIEW_COLUMNS
+            + """ FROM ring_photos WHERE owner=? AND location=?
+            AND camera=? AND width=? AND height=? AND captured<? AND expires>?
+            ORDER BY captured DESC,id DESC LIMIT 12""",
+            (
+                photo["owner"],
+                photo["owner"],
+                photo["camera"],
+                photo["width"],
+                photo["height"],
+                photo["captured"],
+                timestamp(),
+            ),
+        )
+        for prior in rows:
+            if UUID(prior["id"]) in self.policy.photo_review.revoked_snapshots:
+                continue
+            reviewed = view(prior, self.policy.photo_review, db)
+            if reviewed["disposition"] in ("bad", "empty"):
+                continue
+            for person in reviewed["people"]:
+                if person["ownerLabel"] and person["source"] in ("body", "manual"):
+                    yield person["box"]
+
     def analyze(self, actor, sid, *, job=False):
         # Serialize inference and gallery cache usage. Recheck authorization and expiry
         # inside the committing transaction; labels can change while inference runs.
@@ -972,6 +1000,25 @@ class PhotoStore(Store):
                     image.save(encoded, "JPEG", quality=92)
                     _, faces = self.vision.inspect(encoded.getvalue())
                     bodies = body_boxes(image)
+                    marked_regions = (
+                        [
+                            item["box"]
+                            for item in view(row, self.policy.photo_review, db)[
+                                "people"
+                            ]
+                            if item["source"] == "manual"
+                        ]
+                        if json.loads(row["observations"])
+                        else []
+                    )
+                    faces = regional_faces(
+                        image,
+                        chain(
+                            marked_regions, bodies, self.prior_person_regions(db, row)
+                        ),
+                        faces,
+                        self.vision.inspect,
+                    )
                     people = [observation(b, "body") for b in bodies]
                     if job:
                         photo_jobs.trace(

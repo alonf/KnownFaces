@@ -9,6 +9,7 @@ from PIL import Image, UnidentifiedImageError
 
 from .models import DIRECTORY, MODELS, verified
 
+FACE_FRAME_LIMIT = 736
 MAX_BYTES = 12 * 1024 * 1024
 MODEL_VERSION = "yunet-2023mar+sface-2021dec/bgr-v1"
 
@@ -55,7 +56,7 @@ class Vision:
         if image is None:
             raise ValueError("Image decoding failed")
         h, w = image.shape[:2]
-        ratio = min(1.0, 736 / max(h, w))
+        ratio = min(1.0, FACE_FRAME_LIMIT / max(h, w))
         small = cv2.resize(image, (max(1, round(w * ratio)), max(1, round(h * ratio))))
         sy, sx = small.shape[:2]
         found = []

@@ -120,6 +120,34 @@ def main():
         reference = enrolled["faces"][0]
         hit = analyze()["modelMatch"]
         assert hit["personId"] == reference["reference"]["personId"]
+        # A different wide shot contains a small portrait at a previously marked
+        # position. The full-frame search misses it. Only current pixels can match.
+        wide = Image.new("RGB", (1920, 1080), "#5a667a")
+        out = BytesIO()
+        wide.save(out, "JPEG", quality=92)
+        blank = out.getvalue()
+        earlier = store.save(actor, "fixed-camera", "marked", blank, timestamp())
+        store.change(
+            actor,
+            earlier["snapshotId"],
+            earlier["imageRevision"],
+            None,
+            [860, 400, 76, 84],
+            0,
+            "Marked position",
+            True,
+        )
+        wide.paste(Image.open(BytesIO(other)).resize((76, 84)), (860, 400))
+        out = BytesIO()
+        wide.save(out, "JPEG", quality=92)
+        distant = out.getvalue()
+        assert not store.vision.inspect(distant)[1]
+        scene = store.save(actor, "fixed-camera", "wide", distant, timestamp())
+        (small_face,) = store.analyze(actor, scene["snapshotId"])["faces"]
+        assert (
+            small_face["modelMatch"]["personId"] == reference["reference"]["personId"]
+        )
+        assert small_face["ownerLabel"] is None
         removed = store.reference(
             actor,
             {"knownfaces.enroll"},
@@ -137,7 +165,7 @@ def main():
         with store.connection() as db:
             assert {
                 bytes(r[0]) for r in db.execute("SELECT original FROM ring_photos")
-            } == {original, other}
+            } == {original, other, blank, distant}
             assert db.execute("SELECT count(*) FROM samples").fetchone()[0] == 0
         print(
             f"Distinct synthetic portraits: no match, matched at {hit['similarity']:.3f}, no match after removal."

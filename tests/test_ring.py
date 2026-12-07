@@ -2511,3 +2511,66 @@ def test_alert_without_recognition_grant_never_queues(flow):
         assert (
             sql.execute("SELECT attempts FROM photo_analysis_jobs").fetchone()[0] == 0
         )
+
+
+def test_prior_search_areas_are_scoped_and_follow_owner_corrections(flow):
+    from uuid import UUID
+    from knownfaces.photo_store import owner_id
+
+    _, _, service, _ = flow
+    store = photo_store.PhotoStore(service.path, service.vision, service.policy)
+    owner = owner_id(store.policy)
+    start = datetime.now(UTC) - timedelta(minutes=5)
+
+    def save(key, camera="camera", offset=0):
+        return store.save(
+            owner,
+            camera,
+            key,
+            photo((0, 0, 0)),
+            (start + timedelta(seconds=offset)).isoformat(),
+        )
+
+    def mark(saved):
+        record = store.change(
+            owner,
+            saved["snapshotId"],
+            saved["imageRevision"],
+            None,
+            [30, 20, 90, 170],
+            0,
+            "Example",
+            True,
+        )
+        return record["people"][0]
+
+    prior = save("earlier")
+    person = mark(prior)
+    current = save("current", offset=10)
+    mark(save("other camera", camera="another"))
+    mark(save("future", offset=20))
+
+    def areas():
+        with store.connection() as db:
+            row = db.execute(
+                "SELECT * FROM ring_photos WHERE id=?", (current["snapshotId"],)
+            ).fetchone()
+            return list(store.prior_person_regions(db, row))
+
+    assert areas() == [person["box"]]
+    base_policy = store.policy
+    store.policy = base_policy.model_copy(
+        update={
+            "photo_review": base_policy.photo_review.model_copy(
+                update={"revoked_snapshots": {UUID(prior["snapshotId"])}}
+            )
+        }
+    )
+    assert areas() == []
+    store.policy = base_policy
+    with store.connection(write=True) as db:
+        db.execute(
+            "INSERT INTO photo_queue_edits VALUES(?,?,?,?,?)",
+            (prior["snapshotId"], "fixture", 1, "bad", 1),
+        )
+    assert areas() == []

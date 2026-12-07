@@ -102,7 +102,7 @@ The agent can upload one original image through the authenticated remote MCP. Kn
 
 ## License
 
-The KnownFaces source code is available under the [MIT License](LICENSE). The build downloads YuNet and SFace with their own licenses and includes the notices in the local image. The source repository contains no model weights or portrait fixtures. [YuNet license](https://github.com/opencv/opencv_zoo/blob/47534e27c9851bb1128ccc0102f1145e27f23f98/models/face_detection_yunet/LICENSE) · [SFace license](https://github.com/opencv/opencv_zoo/blob/47534e27c9851bb1128ccc0102f1145e27f23f98/models/face_recognition_sface/LICENSE)
+The KnownFaces source code is available under the [MIT License](LICENSE). The build downloads YOLOX, YuNet and SFace with their own licenses and includes the notices in the local image. The source repository contains no model weights or portrait fixtures. [YOLOX license](https://github.com/opencv/opencv_zoo/blob/47534e27c9851bb1128ccc0102f1145e27f23f98/models/object_detection_yolox/LICENSE) · [YuNet license](https://github.com/opencv/opencv_zoo/blob/47534e27c9851bb1128ccc0102f1145e27f23f98/models/face_detection_yunet/LICENSE) · [SFace license](https://github.com/opencv/opencv_zoo/blob/47534e27c9851bb1128ccc0102f1145e27f23f98/models/face_recognition_sface/LICENSE)
 
 
 The production review link opens the existing snapshot screen over Azure HTTPS from a mobile browser. Entra authenticates the browser independently of the MCP connector. The gateway serves the owner’s review inbox and exact photo links through the outbound Relay. Observation edits require a separate label grant. [Photo review and MCP corrections](docs/photo-review.md) [Production release and rollback](docs/production-photo-release.md)

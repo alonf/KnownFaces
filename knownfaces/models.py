@@ -17,6 +17,15 @@ MODELS = {
 }
 
 
+PERSON_MODEL = (
+    "object_detection_yolox_2022nov.onnx",
+    (
+        "object_detection_yolox",
+        "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063",
+    ),
+)
+
+
 def verified(path, expected):
     if sha256(path.read_bytes()).hexdigest() != expected:
         raise RuntimeError(f"Model checksum mismatch: {path.name}")
@@ -24,7 +33,7 @@ def verified(path, expected):
 
 def fetch():
     DIRECTORY.mkdir(exist_ok=True, parents=True)
-    for name, (folder, digest) in MODELS.items():
+    for name, (folder, digest) in (*MODELS.items(), PERSON_MODEL):
         path = DIRECTORY / name
         if not path.exists():
             url = f"https://media.githubusercontent.com/media/opencv/opencv_zoo/{REV}/models/{folder}/{name}"

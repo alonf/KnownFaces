@@ -61,6 +61,7 @@ knownfaces/browser.py
 knownfaces/jobs.py
 knownfaces/manage.py
 knownfaces/models.py
+knownfaces/person_detection.py
 knownfaces/photo_alert.py
 knownfaces/photo_jobs.py
 knownfaces/photo_store.py
@@ -136,6 +137,7 @@ tests/test_entra_release.py
 tests/test_installed_dispatch.py
 tests/test_loader.py
 tests/test_mixed.py
+tests/test_person_detection.py
 tests/test_photo_screen.py
 tests/test_release.py
 tests/test_remote.py
