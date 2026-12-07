@@ -47,6 +47,21 @@ def test_only_new_face_inside_target_is_added_in_original_coordinates():
     assert result[1].vector is face.vector and face.box == [30, 48, 22, 24]
 
 
+def test_overlapping_search_windows_keep_faces_only_inside_the_second_target():
+    frame = Image.new("RGB", (1200, 800))
+    targets = [[400, 200, 80, 160], [410, 200, 80, 160]]
+    # Both padded crops see the face centered at x=480 in original pixels.
+    positions = iter([82, 72])
+
+    def inspect(_):
+        return "image/jpeg", [
+            Face([next(positions), 50, 16, 20], 0.96, np.ones(2), b"face")
+        ]
+
+    faces = regional_faces(frame, targets, [], inspect)
+    assert [f.box for f in faces] == [[472, 230, 16, 20]]
+
+
 def test_marked_empty_regions_do_not_invent_matches_or_exceed_budget():
     frame = Image.new("RGB", (1600, 900))
     boxes = [[200 * i, 200, 96, 200] for i in range(7)]

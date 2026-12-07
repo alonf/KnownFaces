@@ -85,9 +85,16 @@ def regional_faces(image, regions, full_faces, inspect):
         window = [left, top, width, height]
         if min(width, height) < 32 or max(width, height) >= max(image.size) * 0.85:
             continue
-        if any(iou(window, prior) > 0.8 for prior in windows):
+        if any(
+            iou(window, prior) > 0.8
+            and px0 <= x
+            and py0 <= y
+            and x + w <= px0 + pw
+            and y + h <= py0 + ph
+            for prior, (px0, py0, pw, ph) in windows
+        ):
             continue
-        windows.append(window)
+        windows.append((window, box))
         data = BytesIO()
         image.crop((left, top, right, bottom)).save(data, "JPEG", quality=92)
         _, found = inspect(data.getvalue())
