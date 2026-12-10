@@ -58,12 +58,22 @@
           <p id="photo-event"></p>
           <div class="review-layout">
             <div class="photo-mat">
-              <div class="photo-frame">
-                <img id="photo-preview" alt="Saved event photo" />
-                <svg id="photo-overlay" aria-hidden="true">
-                  <rect id="photo-face-selection" width="0" height="0" />
-                  <rect id="photo-selection" width="0" height="0" />
-                </svg>
+              <div class="photo-tools" role="group" aria-label="Photo view">
+                <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
+                <output id="zoom-level" aria-label="Photo zoom">100%</output>
+                <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+                <button type="button" id="zoom-person">Zoom to selection</button>
+                <button type="button" id="zoom-fit">Fit photo</button>
+                <button type="button" id="photo-guides">Hide boxes</button>
+              </div>
+              <div id="photo-viewport" tabindex="0" role="region" aria-label="Photo. Scroll to pan when zoomed.">
+                <div class="photo-frame">
+                  <img id="photo-preview" alt="Saved event photo" />
+                  <svg id="photo-overlay" aria-hidden="true">
+                    <rect id="photo-face-selection" width="0" height="0" />
+                    <rect id="photo-selection" width="0" height="0" />
+                  </svg>
+                </div>
               </div>
             </div>
             <aside class="observation-panel">

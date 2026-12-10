@@ -308,6 +308,38 @@ body:not(.remote-review):not(.local-review) .review-back {
 }
 .photo-frame {
   width: 100%;
+  max-width: none;
+}
+.photo-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px;
+  color: white;
+}
+.photo-tools button {
+  background: #233e35;
+  color: white;
+  border: 1px solid #718c7f;
+  padding: 5px 9px;
+  min-height: 34px;
+}
+.photo-tools button:disabled {
+  opacity: .55;
+}
+#zoom-level {
+  min-width: 4ch;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+#photo-viewport {
+  overflow: auto;
+  position: relative;
+}
+#photo-viewport.hide-boxes #photo-frame-buttons,
+#photo-viewport.hide-boxes #photo-overlay {
+  visibility: hidden;
 }
 .photo-frame img {
   width: 100%;
@@ -340,7 +372,7 @@ body:not(.remote-review):not(.local-review) .review-back {
 }
 #photo-selection {
   stroke: #fece70;
-  stroke-width: 3;
+  stroke-width: 1.5;
 }
 .observation-panel {
   padding: 20px;
