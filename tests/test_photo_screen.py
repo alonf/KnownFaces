@@ -269,6 +269,15 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
             playwright.expect(page.locator("#wrong-match")).to_be_hidden()
             page.locator("#photo-people button").nth(1).click()
             assert page.locator("#photo-actions").is_visible()
+            page.get_by_role("button", name="Zoom to selection").click()
+            viewport = page.locator("#photo-viewport")
+            assert viewport.evaluate("v => v.scrollWidth > v.clientWidth && v.scrollLeft > 0")
+            page.get_by_role("button", name="Hide boxes").click()
+            playwright.expect(page.locator("#photo-selection")).to_be_hidden()
+            playwright.expect(page.locator("[name=ownerLabel]")).to_be_enabled()
+            page.get_by_role("button", name="Show boxes").click()
+            page.get_by_role("button", name="Fit photo").click()
+            playwright.expect(page.locator("#zoom-level")).to_have_text("100%")
             assert page.evaluate(
                 "document.documentElement.scrollWidth<=window.innerWidth"
             )
@@ -279,9 +288,11 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
             )
             page.get_by_role("button", name="Not a person", exact=True).click()
             playwright.expect(page.locator("#photo-people li")).to_have_count(1)
+            playwright.expect(page.locator("#photo-event")).to_contain_text("Reviewed")
             page.get_by_text("Dismissed observations", exact=False).click()
             page.get_by_role("button", name="Restore box", exact=False).click()
             playwright.expect(page.locator("#photo-people li")).to_have_count(2)
+            playwright.expect(page.locator("#photo-event")).to_contain_text("Needs review")
             if mobile:
                 page.locator("#photo-people button").nth(1).click()
                 page.locator("#photo-label input[name=ownerLabel]").fill(
@@ -293,6 +304,35 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
                 assert current["people"][1]["ownerLabel"] == "Fixture mobile"
                 assert current["people"][1]["reference"] is None
                 assert current["people"][0]["reference"] is None
+                assert current["disposition"] == "reviewed" and not current["needsReview"]
+                playwright.expect(page.locator("#photo-event")).to_contain_text("Reviewed")
+                assert page.url == saved["reviewUrl"]
+                page.get_by_role("button", name="Zoom in", exact=True).click()
+                page.get_by_role("button", name="Draw a person box").click()
+                viewport.scroll_into_view_if_needed()
+                frame = page.locator("#photo-overlay").bounding_box()
+
+                def original_point(x, y):
+                    return (
+                        frame["x"] + x * frame["width"] / 800,
+                        frame["y"] + y * frame["height"] / 500,
+                    )
+
+                page.mouse.move(*original_point(310, 175))
+                page.mouse.down()
+                page.mouse.move(*original_point(350, 235))
+                page.mouse.up()
+                page.locator("[name=ownerLabel]").fill("Additional fixture")
+                page.get_by_role("button", name="Save tag", exact=True).click()
+                playwright.expect(page.locator("#photo-people li")).to_have_count(3)
+                additional = invoke("review_photo", {"snapshotId": sid})
+                box = next(
+                    p["box"] for p in additional["people"]
+                    if p["ownerLabel"] == "Additional fixture"
+                )
+                assert box == pytest.approx([310, 175, 40, 60], abs=2)
+                assert additional["disposition"] == "reviewed"
+                assert page.url == saved["reviewUrl"]
             assert not errors
             ctx.close()
         browser.close()

@@ -95,6 +95,15 @@ The existing app SHALL present authorized, paginated Needs review and Recent pho
 - **WHEN** analysis is pending or failed and every current observation has an owner-confirmed label
 - **THEN** the photo remains in Needs review until successful analysis resolves the outstanding review criteria
 
+#### Scenario: Inspect a distant person
+- **WHEN** the owner selects a small region and zooms to it
+- **THEN** the photo and selectable regions scale together, boxes can be hidden for inspection, and drawing or adjusting a box still uses the original image coordinates
+
+#### Scenario: Finish tagging and keep editing
+- **WHEN** the owner resolves the last outstanding region of a successfully analyzed photo
+- **THEN** the photo is Reviewed, leaves Needs review, and stays open for adding another person
+- **AND** an undo that leaves an unresolved region returns the automatically reviewed photo to Needs review
+
 #### Scenario: Continue after a photo is withdrawn
 - **WHEN** the owner loads another page of Recent or Needs review after the last photo on the preceding page expires or is revoked
 - **THEN** the collection continues in descending capture time and snapshot ID order and applies current access and retention rules to the returned photos

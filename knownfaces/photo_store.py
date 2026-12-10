@@ -460,7 +460,11 @@ def view(photo, review, db):
         (photo["id"],),
     ).fetchone()
     disposition = queue["state"] if queue else "auto"
-    needs_review = photo["status"] in ("pending", "failed") or any(
+    analysis = photo_jobs.progress(db, photo)
+    unfinished = photo["status"] in ("pending", "failed") or analysis["state"] in (
+        "waiting", "analyzing", "failed"
+    )
+    needs_review = unfinished or any(
         t["result"] != "confirmed" for t in active
     )
     if disposition in ("bad", "empty", "reviewed"):
@@ -469,7 +473,9 @@ def view(photo, review, db):
         n for n, _ in edits.values()
     ):
         needs_review = True
-    analysis = photo_jobs.progress(db, photo)
+    elif not needs_review and (active or dismissed):
+        # Derived from saved edits so Undo or a new unresolved detection reopens it.
+        disposition = "reviewed"
     if analysis["state"] == "failed":
         status = "failed"
     return dict(
@@ -512,10 +518,10 @@ def validate_box(box, photo):
         raise ValueError("Box outside the displayed image")
 
 
-def marked(photo, targets=(), candidates=()):
+def marked(photo, targets=(), candidates=(), *, max_edge=960):
     image = raster(photo["original"])
-    scale = min(1, 960 / max(image.size))
-    image.thumbnail((960, 960))
+    scale = min(1, max_edge / max(image.size))
+    image.thumbnail((max_edge, max_edge))
     draw = ImageDraw.Draw(image)
     boxes = [(str(i), p["box"], "orange") for i, p in enumerate(targets, 1)]
     for i, box in enumerate(candidates):
@@ -951,12 +957,13 @@ class PhotoStore(Store):
                 result["nextPhotosCursor"] = page_cursor(
                     self.cursor_key, actor, "recent", result
                 )
+                return result
+            if clean:
+                return marked(row, candidates=candidates, max_edge=1280)
             targets = result["people"] + [
                 f for f in result["faces"] if not f["personObservationId"]
             ]
-            return (
-                marked(row, () if clean else targets, candidates) if preview else result
-            )
+            return marked(row, targets, candidates)
 
     def prior_person_regions(self, db, photo):
         # Only look at earlier, accessible photos from this owner's exact camera

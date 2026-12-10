@@ -96,7 +96,7 @@ function showPhoto(review, previewUrl, saveLabel) {
   el("photo-preview").src = previewUrl;
   el("photo-event").textContent = [
     date(review.capturedAt),
-    { bad: "Marked bad", empty: "Marked empty", reviewed: "Marked reviewed" }[
+    { bad: "Marked bad", empty: "Marked empty", reviewed: "Reviewed" }[
       review.disposition
     ],
     analysisTitle(review),
@@ -107,6 +107,54 @@ function showPhoto(review, previewUrl, saveLabel) {
   const selection = el("photo-selection");
   const form = el("photo-label");
   const overlay = el("photo-overlay");
+  const viewport = el("photo-viewport");
+  const frame = overlay.parentElement;
+  const samePhoto = viewport.dataset.snapshot === review.snapshotId;
+  viewport.dataset.snapshot = review.snapshotId;
+  viewport.style.aspectRatio = frame.style.aspectRatio =
+    review.width + " / " + review.height;
+  let zoom = samePhoto ? Number(viewport.dataset.zoom) : 1;
+  let selectionBox = null;
+  function guides(show) {
+    viewport.classList.toggle("hide-boxes", !show);
+    el("photo-guides").textContent = show ? "Hide boxes" : "Show boxes";
+  }
+  function scale(value) {
+    zoom = Math.max(1, Math.min(8, value));
+    viewport.dataset.zoom = zoom;
+    frame.style.width = 100 * zoom + "%";
+    el("zoom-level").textContent = Math.round(100 * zoom) + "%";
+    el("zoom-in").disabled = zoom === 8;
+    el("zoom-out").disabled = el("zoom-fit").disabled = zoom === 1;
+  }
+  function zoomTo(value, box) {
+    const cx = box
+      ? (box[0] + box[2] / 2) / review.width
+      : (viewport.scrollLeft + viewport.clientWidth / 2) / frame.offsetWidth;
+    const cy = box
+      ? (box[1] + box[3] / 2) / review.height
+      : (viewport.scrollTop + viewport.clientHeight / 2) / frame.offsetHeight;
+    scale(value);
+    viewport.scrollTo(
+      cx * frame.offsetWidth - viewport.clientWidth / 2,
+      cy * frame.offsetHeight - viewport.clientHeight / 2,
+    );
+  }
+  scale(zoom);
+  guides(samePhoto ? !viewport.classList.contains("hide-boxes") : true);
+  el("photo-guides").onclick = () =>
+    guides(viewport.classList.contains("hide-boxes"));
+  el("zoom-in").onclick = () => zoomTo(zoom * 2, selectionBox);
+  el("zoom-out").onclick = () => zoomTo(zoom / 2, selectionBox);
+  el("zoom-fit").onclick = () => zoomTo(1);
+  el("zoom-person").disabled = true;
+  el("zoom-person").onclick = () => {
+    if (!selectionBox) return;
+    zoomTo(
+      0.68 * Math.min(review.width / selectionBox[2], review.height / selectionBox[3]),
+      selectionBox,
+    );
+  };
   const draw = el("photo-draw");
   const faceMark = el("photo-face-selection");
   faceMark.setAttribute("width", 0);
@@ -122,10 +170,13 @@ function showPhoto(review, previewUrl, saveLabel) {
   input.value = "";
   input.disabled = submit.disabled = true;
   function drawing(enabled) {
+    if (enabled) guides(true);
     overlay.classList.toggle("drawing", enabled);
     draw.setAttribute("aria-pressed", String(enabled));
   }
   function mark(box) {
+    selectionBox = box[2] && box[3] ? box : null;
+    el("zoom-person").disabled = !selectionBox;
     ["x", "y", "width", "height"].forEach((attr, i) =>
       selection.setAttribute(attr, box[i]),
     );
@@ -448,7 +499,7 @@ function showPhoto(review, previewUrl, saveLabel) {
     consentState();
     reference.hidden = true;
     actions.hidden = true;
-    selection.setAttribute("width", 0);
+    mark([0, 0, 0, 0]);
     input.value = "";
     input.disabled = submit.disabled = true;
     for (const button of el("photo-people").querySelectorAll("button"))
@@ -520,7 +571,7 @@ function showPhoto(review, previewUrl, saveLabel) {
   };
   overlay.onpointercancel = () => {
     start = pointer = null;
-    selection.setAttribute("width", 0);
+    mark([0, 0, 0, 0]);
   };
   let pendingSave;
   form.onsubmit = run(async () => {
@@ -555,6 +606,7 @@ function showPhoto(review, previewUrl, saveLabel) {
       message(
         [
           "Tag saved",
+          updated?.disposition === "reviewed" && "Photo reviewed",
           saved?.tagOutcome?.samples,
           ...(saved?.tagOutcome?.reasons || []),
         ]

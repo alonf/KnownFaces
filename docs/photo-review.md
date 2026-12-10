@@ -50,6 +50,10 @@ Before the home service updates, the workstation backup step restores the releas
 
 Open the app URL from `knownfaces_app` for the owner's Needs review and Recent collections. Follow the individual `reviewUrl` to return to the saved photo after sign-in. Each numbered region has an equivalent keyboard-selectable row. A face without a linked body has its own row.
 
+For a distant person, select their row and choose **Zoom to selection**. Scroll or swipe to pan. **Hide boxes** gives a clear view while keeping the person selected for tagging. **Fit photo** returns to the whole frame. Drawing a region turns the guides back on.
+
+Saving the last outstanding tag on an analyzed photo marks it **Reviewed** and removes it from Needs review. The same photo stays open. Choose **Draw a person box** to add someone the detector missed, or **Next photo** when you are finished. Undoing the last tag makes the unresolved region reviewable again.
+
 - **Name or correct** saves an owner-provided label using `label_person`. A unique exact name in the authorized gallery may attribute the sighting to that identity. A new or ambiguous name stays an observation label.
 - **Wrong match** uses `correct_photo_observation` with `reject` and the displayed candidate ID. Leave the replacement name empty for Unknown, or enter the owner's correction. **Not a person** uses `dismiss` for just the selected region and its linked face.
 - **Undo correction** reverses the latest active edit on that target. Open **Dismissed observations** to restore a hidden region. MCP callers use the dismissed target ID and its current revision.
