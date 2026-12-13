@@ -130,7 +130,7 @@ def test_signed_in_home_and_mobile_photo(flow, monkeypatch, tmp_path):  # noqa: 
     monkeypatch.setattr(
         Vision,
         "inspect",
-        lambda self, data: (
+        lambda self, data, **options: (
             "image/jpeg",
             [
                 Face(

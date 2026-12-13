@@ -23,6 +23,9 @@ class PhotoPolicy(StrictModel):
     max_snapshots: int = Field(default=256, ge=1, le=1000)
     recognition_wait_seconds: float = Field(default=10, gt=0, le=30)
     alert_deadline_seconds: float = Field(default=20, gt=0, le=60)
+    # An authorized upload starts analysis at once, so the result is ready
+    # when the agent prepares its alert. Set false to analyze only on request.
+    analyze_on_save: bool = True
 
     @model_validator(mode="after")
     def origins(self):

@@ -8,7 +8,9 @@ import re
 import secrets
 import sqlite3
 import json
+import os
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from uuid import UUID
 from itertools import chain, groupby
 from io import BytesIO
@@ -21,7 +23,7 @@ from .store import Conflict, Missing, Store, label, one, timestamp, uid
 from .vision import Face
 from . import body_matching, photo_jobs
 from .photo_alert import recognition_fields
-from .person_detection import body_boxes, contains, regional_faces
+from .person_detection import body_boxes, contains, grade, regional_faces, within_people
 
 MAX_PHOTO = 4 * 1024 * 1024
 MAX_BASE64 = 4 * ((MAX_PHOTO + 2) // 3)
@@ -421,7 +423,8 @@ def view(photo, review, db):
         if f["faceId"] in linked:
             f.update(
                 {
-                    k: linked[f["faceId"]][k]
+                    # A manually marked person carries no model match.
+                    k: linked[f["faceId"]].get(k)
                     for k in (
                         "result",
                         "identity",
@@ -720,6 +723,8 @@ class PhotoStore(Store):
 
     def __init__(self, path, vision, policy):
         super().__init__(path, vision)
+        # Camera stills score lower than portraits. Only clear faces are compared.
+        self.threshold = float(os.getenv("KF_MATCH", "0.40"))
         self.policy = policy
         with self.connection() as db:
             db.executescript(SCHEMA + photo_jobs.SCHEMA)
@@ -1020,7 +1025,7 @@ class PhotoStore(Store):
                     image = raster(row["original"])
                     encoded = BytesIO()
                     image.save(encoded, "JPEG", quality=92)
-                    _, faces = self.vision.inspect(encoded.getvalue())
+                    _, faces = self.vision.inspect(encoded.getvalue(), lenient=True)
                     bodies = body_boxes(image)
                     marked_regions = (
                         [
@@ -1033,13 +1038,17 @@ class PhotoStore(Store):
                         if json.loads(row["observations"])
                         else []
                     )
+                    # A weak face counts only inside a person found in this image.
+                    faces = within_people(
+                        faces, marked_regions + bodies, self.vision.threshold
+                    )
                     faces = regional_faces(
                         image,
                         chain(
                             marked_regions, bodies, self.prior_person_regions(db, row)
                         ),
                         faces,
-                        self.vision.inspect,
+                        partial(self.vision.inspect, region=True),
                     )
                     people = [observation(b, "body") for b in bodies]
                     if job:
@@ -1155,7 +1164,13 @@ class PhotoStore(Store):
                     )
                 ]
                 vectors = [self.face(write, sid, fid) for fid in ids]
-                hits = self.matches(write, vectors)
+                clear = [i for i, face in enumerate(vectors) if face.clear]
+                hits = {
+                    clear[i]: hit
+                    for i, hit in self.matches(
+                        write, [vectors[i] for i in clear]
+                    ).items()
+                }
                 results = []
                 previous = {f["faceId"]: f for f in json.loads(current["face_results"])}
                 for i, fid in enumerate(ids):
@@ -1668,6 +1683,11 @@ class PhotoStore(Store):
         image.save(encoded, "JPEG", quality=92)
         try:
             _, faces = self.vision.inspect(encoded.getvalue())
+            if not faces or (len(faces) == 1 and not faces[0].clear):
+                # The owner selected this person, so search the region enlarged.
+                _, found = self.vision.inspect(encoded.getvalue(), region=True)
+                if not faces or (len(found) == 1 and grade(found[0]) > grade(faces[0])):
+                    faces = found
         except (ValueError, OSError, cv2.error):
             return None
         if len(faces) != 1:
@@ -1745,7 +1765,11 @@ class PhotoStore(Store):
         if action == "label" and profile and name:
             if profile["face"] and not fid:
                 fid = self.selected_face(db, row, item, people)
-            if profile["face"] and fid:
+            # An existing reference for this same person stays as it is.
+            clear = bool(fid) and (
+                bool(active and active[0] == person) or self.face(db, sid, fid).clear
+            )
+            if profile["face"] and clear:
                 if not active or active[0] != person:
                     sample = self.add_sample(
                         db, person, None, self.face(db, sid, fid), 2
@@ -1760,9 +1784,11 @@ class PhotoStore(Store):
                 face = True
             else:
                 reasons.append(
-                    "No linked usable face"
-                    if profile["face"]
-                    else "Face matching disabled"
+                    "Face matching disabled"
+                    if not profile["face"]
+                    else "Face too small or unclear for a reference"
+                    if fid
+                    else "No linked usable face"
                 )
             if profile["body"]:
                 vector, reason = self.body_vector(row, item, people)
@@ -1963,6 +1989,10 @@ class PhotoStore(Store):
                 confirmed = name or item["ownerLabel"]
                 if not confirmed:
                     raise ValueError("Confirm a name for this face")
+                if not active and not self.face(db, sid, fid).clear:
+                    raise ValueError(
+                        "This face is too small or unclear for a reference. Save a tag only."
+                    )
                 person = self.save_reference_sample(
                     db, actor, sid, fid, active, confirmed
                 )

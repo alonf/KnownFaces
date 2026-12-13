@@ -2,7 +2,12 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from knownfaces.person_detection import anchors, decode, regional_faces
+from knownfaces.person_detection import (
+    anchors,
+    decode,
+    regional_faces,
+    within_people,
+)
 from knownfaces.vision import Face
 
 
@@ -73,8 +78,9 @@ def test_marked_empty_regions_do_not_invent_matches_or_exceed_budget():
 
     assert regional_faces(frame, [boxes[0], *boxes], [], inspect) == []
     assert len(calls) == 4
+    # A small still is searched as well. Its regions are enlarged by the caller.
     assert regional_faces(frame.resize((640, 360)), boxes, [], inspect) == []
-    assert len(calls) == 4
+    assert len(calls) == 8
 
 
 @pytest.mark.parametrize(
@@ -100,6 +106,50 @@ def test_regional_retry_replaces_only_the_unusable_face(prior):
     assert regional_faces(frame, [target], [prior], lambda _: ("image/jpeg", [])) == [
         prior
     ]
+
+
+def test_regional_retry_replaces_an_unclear_face_only_with_a_clear_one():
+    frame = Image.new("RGB", (1200, 800))
+    target = [400, 80, 120, 240]
+    weak = Face([412, 96, 30, 30], 0.65, np.ones(2), b"weak")
+    recovered = Face([26, 44, 28, 28], 0.90, np.ones(2), b"recovered")
+    (found,) = regional_faces(
+        frame, [target], [weak], lambda _: ("image/jpeg", [recovered])
+    )
+    assert found.crop == b"recovered" and found.box == [411, 94, 28, 28]
+    # A retry that is no clearer leaves the first detection as it was.
+    again = Face([26, 44, 28, 28], 0.66, np.ones(2), b"again")
+    for retry in ([again], []):
+        assert regional_faces(
+            frame, [target], [weak], lambda _: ("image/jpeg", retry)
+        ) == [weak]
+    # A person who already has a clear face is not searched again.
+    calls = []
+    clear = Face([412, 96, 30, 30], 0.9, np.ones(2), b"clear")
+    assert regional_faces(frame, [target], [clear], calls.append) == [clear]
+    assert not calls
+
+
+def test_weak_face_counts_only_inside_a_person_region():
+    strong = Face([900, 50, 30, 30], 0.9, np.ones(2), b"strong")
+    inside = Face([120, 130, 30, 30], 0.62, np.ones(2), b"inside")
+    stray = Face([600, 400, 30, 30], 0.75, np.ones(2), b"stray")
+    person = [100, 120, 90, 220]
+    assert within_people([strong, inside, stray], [person], 0.82) == [strong, inside]
+    assert within_people([inside, stray], [], 0.82) == []
+
+
+@pytest.mark.parametrize(
+    "box,score,clear",
+    [
+        ([0, 0, 24, 30], 0.7, True),
+        ([0, 0, 23, 30], 0.99, False),
+        ([0, 0, 40, 40], 0.69, False),
+    ],
+)
+def test_only_a_large_confident_face_is_clear(box, score, clear):
+    face = Face(box, score, np.ones(2), b"crop")
+    assert face.usable and face.clear is clear
 
 
 def test_face_inside_a_manual_person_keeps_the_target_only_when_unambiguous():

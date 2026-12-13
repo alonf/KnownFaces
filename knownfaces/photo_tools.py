@@ -91,6 +91,9 @@ def register(tool, base, policy):
         except ValueError:
             raise ValueError("Expected base64 image bytes") from None
         reason = denied_reason(ctx)
+        # An authorized upload starts analysis now. The agent usually prepares
+        # its alert after the event deadline, so waiting until then is too late.
+        queued = not reason and (recognize or settings.analyze_on_save)
         existing = await run_in_threadpool(
             store.save,
             owner,
@@ -98,7 +101,7 @@ def register(tool, base, policy):
             eventId,
             data,
             capturedAt,
-            recognize=recognize,
+            recognize=recognize or queued,
             reason=reason,
         )
         sid = existing["snapshotId"]
@@ -107,8 +110,14 @@ def register(tool, base, policy):
             sid,
             eventId,
             requested=recognize,
-            reason=reason if recognize else "save_only",
+            reason=reason
+            if recognize
+            else "analyze_on_save"
+            if queued
+            else "save_only",
         )
+        if queued:
+            store.worker.wake.set()
         if recognize and not reason:
             return await store.worker.result(owner, sid)
         keys = (
