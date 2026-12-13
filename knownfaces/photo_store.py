@@ -23,7 +23,7 @@ from .store import Conflict, Missing, Store, label, one, timestamp, uid
 from .vision import Face
 from . import body_matching, photo_jobs
 from .photo_alert import recognition_fields
-from .person_detection import body_boxes, contains, regional_faces, within_people
+from .person_detection import body_boxes, contains, grade, regional_faces, within_people
 
 MAX_PHOTO = 4 * 1024 * 1024
 MAX_BASE64 = 4 * ((MAX_PHOTO + 2) // 3)
@@ -423,7 +423,8 @@ def view(photo, review, db):
         if f["faceId"] in linked:
             f.update(
                 {
-                    k: linked[f["faceId"]][k]
+                    # A manually marked person carries no model match.
+                    k: linked[f["faceId"]].get(k)
                     for k in (
                         "result",
                         "identity",
@@ -1682,9 +1683,11 @@ class PhotoStore(Store):
         image.save(encoded, "JPEG", quality=92)
         try:
             _, faces = self.vision.inspect(encoded.getvalue())
-            if not faces:
+            if not faces or (len(faces) == 1 and not faces[0].clear):
                 # The owner selected this person, so search the region enlarged.
-                _, faces = self.vision.inspect(encoded.getvalue(), region=True)
+                _, found = self.vision.inspect(encoded.getvalue(), region=True)
+                if not faces or (len(found) == 1 and grade(found[0]) > grade(faces[0])):
+                    faces = found
         except (ValueError, OSError, cv2.error):
             return None
         if len(faces) != 1:

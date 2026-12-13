@@ -2534,7 +2534,11 @@ def test_only_clear_faces_are_compared_or_enrolled(flow, monkeypatch):
     monkeypatch.setattr(
         store.vision,
         "inspect",
-        lambda data, **options: ("image/jpeg", [small, weak, clear]),
+        # The enlarged search of the unclear person finds nothing better.
+        lambda data, **options: (
+            "image/jpeg",
+            [] if options.get("region") else [small, weak, clear],
+        ),
     )
     person = str(uuid4())
     with store.connection(write=True) as db:
@@ -2749,6 +2753,59 @@ def test_initial_analysis_links_one_recovered_face_to_the_detected_person(
     assert face["box"] == [411, 94, 28, 28]
     assert person["faceId"] == face["faceId"]
     assert face["personObservationId"] == person["personObservationId"]
+
+
+@pytest.mark.parametrize(
+    "first,enlarged,linked",
+    [
+        # A detection too small to use is retried enlarged.
+        (([10, 10, 15, 15], 0.9), [([12, 12, 28, 28], 0.9)], [112, 32, 28, 28]),
+        # A usable detection that is unclear gives way to a clear one.
+        (([10, 10, 30, 30], 0.65), [([12, 12, 28, 28], 0.9)], [112, 32, 28, 28]),
+        # It stays when the enlarged search finds nothing better.
+        (([10, 10, 30, 30], 0.65), [([12, 12, 28, 28], 0.66)], [110, 30, 30, 30]),
+        (([10, 10, 30, 30], 0.65), [], [110, 30, 30, 30]),
+        # A clear detection needs no second search.
+        (([10, 10, 30, 30], 0.9), None, [110, 30, 30, 30]),
+    ],
+)
+def test_marked_person_face_is_searched_enlarged_until_clear(
+    flow, monkeypatch, first, enlarged, linked
+):
+    from uuid import uuid4
+
+    _, _, service, _ = flow
+    store = photo_store.PhotoStore(service.path, service.vision, service.policy)
+    actor = photo_store.owner_id(store.policy)
+    saved = store.save(actor, "fixture", "marked-face", photo((0, 0, 0)), CAPTURE)
+    calls = []
+
+    def inspect(data, *, lenient=False, region=False):
+        calls.append(region)
+        found = enlarged if region else [first]
+        return "image/jpeg", [
+            Face(box, score, np.ones(128, np.float32), b"fixture")
+            for box, score in found
+        ]
+
+    monkeypatch.setattr(store.vision, "inspect", inspect)
+    record = store.change(
+        actor,
+        saved["snapshotId"],
+        saved["imageRevision"],
+        None,
+        [100, 20, 80, 150],
+        0,
+        "Example",
+        True,
+        request_id=str(uuid4()),
+        consent=True,
+        consent_revision=0,
+        scopes={"knownfaces.enroll"},
+    )
+    assert calls == ([False] if enlarged is None else [False, True])
+    (face,) = record["faces"]
+    assert face["box"] == linked
 
 
 def test_prior_search_limits_distinct_effective_boxes_and_capture_age(flow):

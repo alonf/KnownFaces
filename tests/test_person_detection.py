@@ -108,6 +108,28 @@ def test_regional_retry_replaces_only_the_unusable_face(prior):
     ]
 
 
+def test_regional_retry_replaces_an_unclear_face_only_with_a_clear_one():
+    frame = Image.new("RGB", (1200, 800))
+    target = [400, 80, 120, 240]
+    weak = Face([412, 96, 30, 30], 0.65, np.ones(2), b"weak")
+    recovered = Face([26, 44, 28, 28], 0.90, np.ones(2), b"recovered")
+    (found,) = regional_faces(
+        frame, [target], [weak], lambda _: ("image/jpeg", [recovered])
+    )
+    assert found.crop == b"recovered" and found.box == [411, 94, 28, 28]
+    # A retry that is no clearer leaves the first detection as it was.
+    again = Face([26, 44, 28, 28], 0.66, np.ones(2), b"again")
+    for retry in ([again], []):
+        assert regional_faces(
+            frame, [target], [weak], lambda _: ("image/jpeg", retry)
+        ) == [weak]
+    # A person who already has a clear face is not searched again.
+    calls = []
+    clear = Face([412, 96, 30, 30], 0.9, np.ones(2), b"clear")
+    assert regional_faces(frame, [target], [clear], calls.append) == [clear]
+    assert not calls
+
+
 def test_weak_face_counts_only_inside_a_person_region():
     strong = Face([900, 50, 30, 30], 0.9, np.ones(2), b"strong")
     inside = Face([120, 130, 30, 30], 0.62, np.ones(2), b"inside")

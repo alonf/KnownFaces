@@ -77,12 +77,12 @@ def within_people(faces, regions, threshold):
 
 
 def regional_faces(image, regions, full_faces, inspect):
-    """Search up to four person regions that still lack a usable face."""
+    """Search up to four person regions that still lack a clear face."""
     faces = list(full_faces)
     windows = []
     for box in regions:
         x, y, w, h = box
-        if any(contains(box, face.box) and face.usable for face in faces):
+        if any(contains(box, face.box) and face.clear for face in faces):
             continue
         px, py = max(8, w // 8), max(8, h // 8)
         left, top = max(0, x - px), max(0, y - py)
@@ -114,16 +114,22 @@ def regional_faces(image, regions, full_faces, inspect):
     return faces
 
 
+def grade(face):
+    """Rank a face as unusable, usable or clear."""
+    return face.usable + face.clear
+
+
 def merge_region_face(faces, candidate):
     duplicates = []
     for index, prior in enumerate(faces):
         # A tiny detection can sit inside its refined box with little IoU.
         if iou(prior.box, candidate.box) >= 0.4 or (
-            prior.usable != candidate.usable
+            grade(prior) != grade(candidate)
             and contains(prior.box, candidate.box)
             and contains(candidate.box, prior.box)
         ):
-            if prior.usable or not candidate.usable:
+            # The earlier detection stays unless the retry found a better one.
+            if grade(prior) >= grade(candidate):
                 return
             duplicates.append(index)
     if len(duplicates) == 1:
