@@ -14,7 +14,7 @@ from knownfaces import photo_store
 from knownfaces.app import create_app
 from knownfaces.remote import build_remote
 from knownfaces.remote_oauth import EntraVerifier
-from knownfaces.remote_policy import RemotePolicy
+from knownfaces.remote_policy import PhotoPolicy, RemotePolicy
 from knownfaces.remote_store import RemoteStore
 from knownfaces.retention import maintain
 from knownfaces.vision import Face
@@ -54,6 +54,9 @@ class Vision:
     threshold = 0.82
 
     def inspect(self, data, *, lenient=False, region=False):
+        # The color marker describes the whole frame. A person crop adds nothing.
+        if region:
+            return "image/png", []
         image = Image.open(BytesIO(data))
         red, green, _ = image.getpixel((0, 0))
         faces = []
@@ -83,8 +86,13 @@ def flow(tmp_path, monkeypatch, request):
             "photo_review": {
                 "app_origin": "https://review.example.invalid",
                 "permissions": ["intake", "label", "enroll"],
-                # Most tests keep a saved photo unanalyzed until they ask.
-                "analyze_on_save": getattr(request, "param", None) == "analyze",
+                # Most tests keep a saved photo unanalyzed until they ask. A home
+                # from an earlier release has no such setting and never analyzes on save.
+                **(
+                    {"analyze_on_save": getattr(request, "param", None) == "analyze"}
+                    if "analyze_on_save" in PhotoPolicy.model_fields
+                    else {}
+                ),
                 **(
                     {
                         "network": "internet",
