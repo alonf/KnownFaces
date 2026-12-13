@@ -17,7 +17,9 @@ from knownfaces.store import timestamp
 
 
 class NoFaces:
-    def inspect(self, data):
+    threshold = 0.82
+
+    def inspect(self, data, **options):
         return "image/png", []
 
 

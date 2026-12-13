@@ -28,3 +28,4 @@
 - [x] 5.1 Persist requested work, recover interrupted analysis and return one alert at its deadline.
 - [x] 5.2 Surface job progress and test expired budgets, denied requests, missed detections and restart.
 - [ ] 5.3 Verify one new eligible event through the normal production client and its delivery record.
+- [x] 5.4 Start analysis when an authorized photo is saved, detect at delivered resolution with enlarged person regions, and compare or enroll only clear faces.

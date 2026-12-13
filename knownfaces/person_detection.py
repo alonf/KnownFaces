@@ -9,7 +9,6 @@ import cv2
 import numpy as np
 
 from .models import DIRECTORY, PERSON_MODEL, verified
-from .vision import FACE_FRAME_LIMIT
 
 SIZE = 640
 CONFIDENCE = 0.35
@@ -68,11 +67,18 @@ def body_boxes(image):
     return decode(rows, w, h, rw / w, rh / h)
 
 
+def within_people(faces, regions, threshold):
+    """Keep a weakly detected face only where a person region supports it."""
+    return [
+        face
+        for face in faces
+        if face.score >= threshold or any(contains(box, face.box) for box in regions)
+    ]
+
+
 def regional_faces(image, regions, full_faces, inspect):
-    """Search up to four person regions when the full-frame face pass downsampled."""
+    """Search up to four person regions that still lack a usable face."""
     faces = list(full_faces)
-    if max(image.size) <= FACE_FRAME_LIMIT:
-        return faces
     windows = []
     for box in regions:
         x, y, w, h = box

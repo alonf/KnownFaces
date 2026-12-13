@@ -51,7 +51,9 @@ CAPTURE = datetime.now(UTC).isoformat()
 
 
 class Vision:
-    def inspect(self, data):
+    threshold = 0.82
+
+    def inspect(self, data, *, lenient=False, region=False):
         image = Image.open(BytesIO(data))
         red, green, _ = image.getpixel((0, 0))
         faces = []
@@ -81,6 +83,8 @@ def flow(tmp_path, monkeypatch, request):
             "photo_review": {
                 "app_origin": "https://review.example.invalid",
                 "permissions": ["intake", "label", "enroll"],
+                # Most tests keep a saved photo unanalyzed until they ask.
+                "analyze_on_save": getattr(request, "param", None) == "analyze",
                 **(
                     {
                         "network": "internet",
@@ -1074,7 +1078,7 @@ def test_review_queue_keeps_unfinished_photo_with_confirmed_region(
     sid = saved["snapshotId"]
     if analysis_status == "failed":
 
-        def unavailable(*args):
+        def unavailable(*args, **options):
             raise RuntimeError("Fixture detector unavailable")
 
         with monkeypatch.context() as patch:
@@ -2098,7 +2102,7 @@ def test_single_save_regions_consent_and_retry(flow, monkeypatch):
         and poor["ownerLabel"] == edit["ownerLabel"]
     )
 
-    def failed_crop(self, data):
+    def failed_crop(self, data, **options):
         raise ValueError("Unusable synthetic crop")
 
     monkeypatch.setattr(Vision, "inspect", failed_crop)
@@ -2410,11 +2414,11 @@ def test_alert_timeout_releases_photo_and_job_finishes_once(flow, monkeypatch, e
     original = Vision.inspect
     calls = []
 
-    def slow(self, data):
+    def slow(self, data, **options):
         calls.append(1)
         started.set()
         assert release.wait(8)
-        return original(self, data)
+        return original(self, data, **options)
 
     monkeypatch.setattr(Vision, "inspect", slow)
     receipt = invoke("submit_photo", upload("face") | {"recognize": False})
@@ -2458,6 +2462,138 @@ def test_alert_timeout_releases_photo_and_job_finishes_once(flow, monkeypatch, e
     assert calls == [1]
     with db.connection() as sql:
         assert sql.execute("SELECT count(*) FROM ring_alerts").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("flow", ["analyze"], indirect=True)
+def test_authorized_upload_is_analyzed_before_a_late_alert(flow):
+    from time import monotonic, sleep
+
+    invoke, _, db, _ = flow
+    unauthorized = invoke(
+        "submit_photo",
+        upload("back") | {"recognize": False},
+        scope="knownfaces.intake",
+    )
+    assert unauthorized["analysis"]["state"] == "not_run"
+    receipt = invoke("submit_photo", upload("face") | {"recognize": False})
+    sid = receipt["snapshotId"]
+    assert receipt["status"] == "saved" and "people" not in receipt
+    assert receipt["analysis"]["state"] in ("waiting", "analyzing", "complete")
+    until = monotonic() + 6
+    while monotonic() < until:
+        if invoke("review_photo", {"snapshotId": sid})["analysis"]["state"] == (
+            "complete"
+        ):
+            break
+        sleep(0.1)
+    # The agent reaches the alert long after both deadlines. No time is left to
+    # analyze, and the saved result is already there.
+    late = (datetime.now(UTC) - timedelta(seconds=90)).isoformat()
+    alert = invoke(
+        "prepare_photo_alert",
+        dict(
+            snapshotId=sid,
+            personVisible=True,
+            eventReceivedAt=late,
+            photoAvailableAt=late,
+        ),
+    )
+    assert alert["action"] == "send_once" and alert["status"] == "no_match"
+    assert len(alert["people"]) == 1 and alert["reviewUrl"] == receipt["reviewUrl"]
+    with db.connection() as sql:
+        assert [
+            tuple(r)
+            for r in sql.execute("SELECT state FROM photo_analysis_jobs ORDER BY rowid")
+        ] == [("complete",)]
+
+
+def test_only_clear_faces_are_compared_or_enrolled(flow, monkeypatch):
+    import json
+    from uuid import uuid4
+
+    _, _, service, _ = flow
+    store = photo_store.PhotoStore(service.path, service.vision, service.policy)
+    actor = photo_store.owner_id(store.policy)
+    saved = store.save(actor, "fixture", "clarity", photo((0, 0, 0)), CAPTURE)
+    sid = saved["snapshotId"]
+    small = Face([20, 20, 23, 30], 0.95, np.eye(128, dtype=np.float32)[0], b"small")
+    weak = Face([120, 20, 30, 30], 0.69, np.eye(128, dtype=np.float32)[1], b"weak")
+    clear = Face([220, 20, 24, 30], 0.7, np.eye(128, dtype=np.float32)[2], b"clear")
+    # The two low-scoring faces each sit inside a detected person.
+    monkeypatch.setattr(
+        photo_store, "body_boxes", lambda _: [[100, 10, 70, 200], [200, 10, 70, 200]]
+    )
+    monkeypatch.setattr(
+        store.vision,
+        "inspect",
+        lambda data, **options: ("image/jpeg", [small, weak, clear]),
+    )
+    person = str(uuid4())
+    with store.connection(write=True) as db:
+        db.execute("INSERT INTO people VALUES(?,?)", (person, "Fixture clear"))
+    compared = []
+
+    def matches(db, faces):
+        compared.append([face.box for face in faces])
+        return {0: (person, 0.9)}
+
+    monkeypatch.setattr(store, "matches", matches)
+    record = store.analyze(actor, sid)
+    assert compared == [[clear.box]]
+    results = {tuple(f["box"]): f for f in record["faces"]}
+    assert set(results) == {tuple(f.box) for f in (small, weak, clear)}
+    assert results[tuple(clear.box)]["modelMatch"]["personId"] == person
+    assert all(
+        results[tuple(f.box)]["modelResult"] == "no_match" for f in (small, weak)
+    )
+
+    def enroll(face):
+        item = results[tuple(face.box)]
+        return store.reference(
+            actor,
+            {"knownfaces.enroll", "knownfaces.label"},
+            sid,
+            saved["imageRevision"],
+            item["faceId"],
+            item["revision"],
+            "add",
+            True,
+            consent=True,
+            name="Fixture clear",
+        )
+
+    for face in (small, weak):
+        with pytest.raises(ValueError, match="too small or unclear"):
+            enroll(face)
+    # A consented tag is saved, yet the unclear face adds no reference.
+    tagged = results[tuple(weak.box)]
+    target = tagged["personObservationId"]
+    store.change(
+        actor,
+        sid,
+        saved["imageRevision"],
+        target,
+        None,
+        tagged["revision"],
+        "Fixture weak",
+        True,
+        request_id=str(uuid4()),
+        consent=True,
+        consent_revision=0,
+        scopes={"knownfaces.enroll"},
+    )
+    with store.connection() as db:
+        outcome = json.loads(
+            db.execute(
+                "SELECT outcome FROM person_tag_outcomes WHERE snapshot=? AND target=?",
+                (sid, target),
+            ).fetchone()[0]
+        )
+    assert outcome["samples"] in ("Tag only", "Body only")
+    assert "Face too small or unclear for a reference" in outcome["reasons"]
+    with store.connection() as db:
+        assert not db.execute("SELECT 1 FROM ring_refs").fetchone()
+    assert any(f["reference"] for f in enroll(clear)["faces"])
 
 
 def test_interrupted_worker_recovers_only_requested_jobs(flow, tmp_path, monkeypatch):
@@ -2591,7 +2727,7 @@ def test_initial_analysis_links_one_recovered_face_to_the_detected_person(
     monkeypatch.setattr(photo_store, "body_boxes", lambda _: [[400, 80, 120, 240]])
     sizes = []
 
-    def inspect(data):
+    def inspect(data, **options):
         with Image.open(BytesIO(data)) as image:
             sizes.append(image.size)
         box = [416, 100, 15, 15] if sizes[-1] == (1200, 800) else [26, 44, 28, 28]

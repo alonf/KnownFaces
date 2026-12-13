@@ -121,8 +121,9 @@ def main():
         hit = analyze()["modelMatch"]
         assert hit["personId"] == reference["reference"]["personId"]
         # A different wide shot contains a small portrait at a previously marked
-        # position. The full-frame search misses it. Only current pixels can match.
-        wide = Image.new("RGB", (1920, 1080), "#5a667a")
+        # position. The downsampled full-frame search misses it. Only current
+        # pixels can match, and only the enlarged region search finds them.
+        wide = Image.new("RGB", (3840, 2160), "#5a667a")
         out = BytesIO()
         wide.save(out, "JPEG", quality=92)
         blank = out.getvalue()
@@ -132,14 +133,14 @@ def main():
             earlier["snapshotId"],
             earlier["imageRevision"],
             None,
-            [860, 400, 76, 84],
+            [1720, 800, 60, 66],
             0,
             "Marked position",
             True,
         )
         for event in range(12):
             store.save(actor, "fixed-camera", f"unmarked-{event}", blank, timestamp())
-        wide.paste(Image.open(BytesIO(other)).resize((76, 84)), (860, 400))
+        wide.paste(Image.open(BytesIO(other)).resize((60, 66)), (1720, 800))
         out = BytesIO()
         wide.save(out, "JPEG", quality=92)
         distant = out.getvalue()

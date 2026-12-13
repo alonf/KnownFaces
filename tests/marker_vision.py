@@ -18,7 +18,9 @@ def frame(*markers):
 
 
 class MarkerVision:
-    def inspect(self, data):
+    threshold = 0.82
+
+    def inspect(self, data, *, lenient=False, region=False):
         if len(data) > MAX_BYTES:
             raise ValueError("Image too large")
         try:

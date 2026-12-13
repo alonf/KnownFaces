@@ -165,12 +165,17 @@ Both interfaces SHALL use the same authorized observation edits and owner-record
 - **AND** undo preserves the current person-level consent and does not restore removed references
 
 ### Requirement: Durable requested photo recognition
-The home service SHALL persist one job per authorized recognition request on a saved snapshot, independent of the notification time budget. The worker SHALL recover interrupted work, bound retries, and use current authorization, observations and consent at commit. A save-only upload SHALL NOT schedule work.
+The home service SHALL persist one job per authorized recognition request on a saved snapshot, independent of the notification time budget. An upload with the recognition grant SHALL request analysis at save unless the operator disables it. The worker SHALL recover interrupted work, bound retries, and use current authorization, observations and consent at commit. Any other upload SHALL NOT schedule work.
 
 #### Scenario: Deadline exhausted before alert preparation
 - **WHEN** an authorized client prepares an ordinary alert after the photo or event deadline
 - **THEN** it can send the saved original and link once while requested analysis continues
 - **AND** reading that same photo reports the completed outcome or a processing failure without another notification
+
+#### Scenario: Result ready for an alert prepared after its deadline
+- **WHEN** an authorized client saves an ordinary event photo and prepares its alert after the photo and event deadlines
+- **THEN** analysis began at the save and the single alert carries the completed outcome
+- **AND** an upload without the recognition grant stays unanalyzed
 
 #### Scenario: Restart without processing historical photos
 - **WHEN** the home service restarts with interrupted and save-only photos
@@ -179,8 +184,14 @@ The home service SHALL persist one job per authorized recognition request on a s
 
 #### Scenario: Find people and small faces in the original still
 - **WHEN** an authorized analysis runs on a high-resolution still
-- **THEN** the home service detects people across the full image and can search up to four person regions for faces at a higher effective resolution
+- **THEN** the home service detects people and faces in the delivered pixels, up to 1920 on the long side, and can search up to four person regions for faces enlarged up to three times
+- **AND** a face below the full-frame detection threshold counts only inside a person found or marked in the current image, or inside a searched region
 - **AND** current manual and detected regions take precedence over earlier owner-confirmed regions from accessible photos with the same camera and image geometry
 - **AND** the search considers the 12 most recent distinct eligible marked boxes within the configured retention window. Intervening unmarked stills do not consume this budget.
 - **AND** an unusable full-frame face leaves the region eligible for a closer search. A usable crop detection can replace the corresponding unusable face in original-image coordinates.
 - **AND** an earlier box supplies only a search area. A new observation and any match require evidence in the current image and the existing recognition thresholds.
+
+#### Scenario: Small or uncertain face
+- **WHEN** a detected face is shorter than 24 pixels on a side or its detection score is below 0.7
+- **THEN** the face remains visible for review and tagging
+- **AND** it is neither compared with references nor accepted as a new reference, and the tag outcome states the reason
